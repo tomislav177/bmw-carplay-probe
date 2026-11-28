@@ -46,6 +46,21 @@ class BmwMirrorInputRouter(
     private var prevMedia: CarPlayHidDecoder.MediaButtonsState? = null
     private var focusedSlotIndex: Int? = null
     private var lastFocusInteractionMs: Long = 0L
+    private var loggedContentTouches: Int = 0
+
+    init {
+        BmwTouchAccessibilityService.attachLogger(logger)
+        val a11yActive = BmwTouchAccessibilityService.isActive.value
+        val canGestures = BmwTouchAccessibilityService.canPerformGestures.value
+        logger.log(
+            "DODIR",
+            if (a11yActive) {
+                "✓ Pristupačnost za BMW dodir AKTIVNA (canPerformGestures=$canGestures)"
+            } else {
+                "⚠ Pristupačnost za BMW dodir NIJE UKLJUČENA — Dock pokreće aplikacije, ali dodir po kartama zahtijeva uključenu Pristupačnost!"
+            },
+        )
+    }
 
     fun onHidReport(decoded: CarPlayHidDecoder.DecodedReport) {
         when (decoded.kind) {
@@ -65,10 +80,12 @@ class BmwMirrorInputRouter(
             prevKnob = null
             prevMedia = null
             focusedSlotIndex = null
+            loggedContentTouches = 0
         }
         onDockPressedChanged(null)
         onDockFocusSlotChanged(null)
         BmwTouchAccessibilityService.instance?.resetTouch()
+        BmwTouchAccessibilityService.attachLogger(null)
     }
 
     private fun handleTouch(tp: CarPlayHidDecoder.TouchPoint) {
@@ -92,6 +109,14 @@ class BmwMirrorInputRouter(
                             touchOwner = TouchOwner.CONTENT
                             lastContentPhoneX = pt.x
                             lastContentPhoneY = pt.y
+                            if (loggedContentTouches < 10) {
+                                loggedContentTouches++
+                                logger.log(
+                                    "DODIR",
+                                    "Karta dodir #$loggedContentTouches: BMW(${tp.x},${tp.y}) → Mobitel(${pt.x.toInt()},${pt.y.toInt()}) " +
+                                        "[zaslon=${layout.phoneWidth}×${layout.phoneHeight}, a11y=${BmwTouchAccessibilityService.instance != null}]",
+                                )
+                            }
                             forwardContentTouch(down = true, phoneX = pt.x, phoneY = pt.y)
                         }
                     }

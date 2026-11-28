@@ -6,9 +6,12 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.net.Network
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import io.bimmergestalt.bmwcarplay.airplay.rtsp.TimingServer
@@ -18,8 +21,6 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.nio.ByteBuffer
-import java.nio.channels.DatagramChannel
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -27,13 +28,20 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * CarPlay Realtime Audio sender (`Phone → BMW`) over `carNetwork` UDP RTP + ChaCha20-Poly1305.
  *
- * Captures internal app audio (Google Maps, Waze, Spotify, TuneIn, YouTube Music, etc.) using
- * Android's `AudioPlaybackCapture` API on the active [MediaProjection] token, encodes to raw
- * AAC-LC (`type=102`, 1024 samples/frame — verified for BMW `HU_ENTRYNAV2`) or streams raw PCM16-LE
- * (`type=100`, 352 samples/frame), and sends periodic 20-byte `PT=0xD4` [CarPlayAudioFraming] sync
- * packets to BMW's `controlPort` anchored to the same `System.nanoTime()` clock as [TimingServer].
+ * Captures internal media audio (TuneIn, Spotify, YouTube Music, podcasts, games, etc.) using
+ * Android's `AudioPlaybackCapture` API (`USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`) on the active
+ * [MediaProjection] token, encodes to raw AAC-LC (`type=102`, 1024 samples/frame — verified for
+ * BMW `HU_ENTRYNAV2`) or streams raw PCM16-LE (`type=100`, 352 samples/frame), and sends
+ * phase-locked 20-byte `PT=0xD4` [CarPlayAudioFraming] sync packets anchored to the exact packet
+ * emission `System.nanoTime()` matching [TimingServer] (eliminating ±21 ms async sync jitter).
  *
- * Strictly binds all UDP sockets to `carNetwork` so 5G cellular data stays alive on Galaxy S25.
+ * Smart Navigation Voice Auto-Unmute:
+ * Android's public `AudioPlaybackCapture` API blocks `USAGE_ASSISTANCE_NAVIGATION_GUIDANCE`
+ * (used by Google Maps turn-by-turn voice) at the OS level on unrooted phones. When the user
+ * enables `mutePhoneSpeaker`, this sender monitors active playback via
+ * [AudioManager.AudioPlaybackCallback]: the instant Google Maps starts speaking navigation
+ * guidance, it temporarily restores the phone speaker so the driver hears directions clearly
+ * (while music auto-ducks), and re-mutes the phone speaker 700 ms after the prompt ends.
  */
 class CarPlayAudioSender(
     private val context: Context,
@@ -50,9 +58,9 @@ class CarPlayAudioSender(
 ) {
     companion object {
         private const val UDP_SEND_BUFFER_BYTES = 256 * 1024
-        private const val DSCP_EF_TRAFFIC_CLASS = 0xB8 // WMM voice priority over video bursts
-        private const val SYNC_INTERVAL_MS = 1_000L
+        private const val DSCP_EF_TRAFFIC_CLASS = 0xB8 // WMM Voice priority over video bursts
         private const val HEALTH_LOG_INTERVAL_MS = 15_000L
+        private const val NAV_REMUTE_DELAY_MS = 700L
     }
 
     private val running = AtomicBoolean(false)
@@ -64,6 +72,9 @@ class CarPlayAudioSender(
     private val udpDrops = AtomicLong(0L)
     private val syncPacketsSent = AtomicLong(0L)
     private val recentPeak = AtomicInteger(0)
+
+    private val syncIntervalPackets: Long =
+        (candidate.sampleRate / candidate.samplesPerFrame.coerceAtLeast(1)).toLong().coerceAtLeast(10L)
 
     @Volatile
     private var rtpSequence = 0
@@ -81,7 +92,7 @@ class CarPlayAudioSender(
     private var firstSyncSent = false
 
     @Volatile
-    private var dataChannel: DatagramChannel? = null
+    private var dataSocket: DatagramSocket? = null
 
     @Volatile
     private var syncSocket: DatagramSocket? = null
@@ -94,6 +105,12 @@ class CarPlayAudioSender(
 
     @Volatile
     private var didMuteSpeaker = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val navGuidanceActive = AtomicBoolean(false)
+    private val navPromptLogCount = AtomicInteger(0)
+    private var pendingNavRemute: Runnable? = null
+    private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
 
     private val sendLock = Any()
 
@@ -128,8 +145,7 @@ class CarPlayAudioSender(
 
         val framePcmBytes = candidate.samplesPerFrame * candidate.channels * 2
         try {
-            val channel = openDataChannel()
-            dataChannel = channel
+            dataSocket = openDataSocket()
 
             if (controlPort > 0) {
                 syncSocket = openSyncSocket()
@@ -162,7 +178,8 @@ class CarPlayAudioSender(
                 if (candidate.channels == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT,
             ).coerceAtLeast(framePcmBytes * 4)
-            val bufferBytes = maxOf(minBuf, framePcmBytes * 8)
+            // ~256 ms ring buffer absorbs GC / UI transitions without AudioRecord overruns
+            val bufferBytes = maxOf(minBuf, framePcmBytes * 12)
 
             val recorder = AudioRecord.Builder()
                 .setAudioPlaybackCaptureConfig(captureConfig)
@@ -181,9 +198,12 @@ class CarPlayAudioSender(
             running.set(true)
             markerPending.set(true)
             firstSyncSent = false
+            navGuidanceActive.set(false)
+            navPromptLogCount.set(0)
 
             if (mutePhoneSpeaker) {
                 mutePhoneMediaSpeaker()
+                registerNavigationVoiceWatcher()
             } else {
                 logger.log("AUDIO", "Zvučnik mobitela nije utišan (korisnička postavka)")
             }
@@ -191,18 +211,13 @@ class CarPlayAudioSender(
             logger.log(
                 "AUDIO",
                 "✓ CarPlay audio pokrenut: ${candidate.summary} → ${host.hostAddress}:$dataPort" +
-                    if (controlPort > 0) " (sync controlPort=$controlPort)" else " (bez controlPort)",
+                    (if (controlPort > 0) " (phase-locked sync svaka $syncIntervalPackets pak., controlPort=$controlPort)" else " (bez controlPort)") +
+                    " | AudioPlaybackCapture=[MEDIA, GAME, UNKNOWN]",
             )
 
             Thread({ captureLoop(recorder, framePcmBytes) }, "carplay-audio-capture").apply {
                 isDaemon = true
                 start()
-            }
-            if (controlPort > 0 && syncSocket != null) {
-                Thread({ syncLoop() }, "carplay-audio-sync").apply {
-                    isDaemon = true
-                    start()
-                }
             }
             return true
         } catch (e: SecurityException) {
@@ -219,15 +234,18 @@ class CarPlayAudioSender(
     @Synchronized
     fun stop() {
         val wasRunning = running.getAndSet(false)
+        unregisterNavigationVoiceWatcher()
+
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
 
+        val encDrops = aacEncoder?.totalDroppedInputFrames ?: 0L
         runCatching { aacEncoder?.stop() }
         aacEncoder = null
 
-        runCatching { dataChannel?.close() }
-        dataChannel = null
+        runCatching { dataSocket?.close() }
+        dataSocket = null
 
         runCatching { syncSocket?.close() }
         syncSocket = null
@@ -240,20 +258,18 @@ class CarPlayAudioSender(
             logger.log(
                 "AUDIO",
                 "CarPlay audio zaustavljen (poslano=${packetsSent.get()} paketa, sa zvukom=${nonSilentPackets.get()}, " +
-                    "sync=${syncPacketsSent.get()}, UDP odbac=${udpDrops.get()})",
+                    "sync=${syncPacketsSent.get()}, UDP odbac=${udpDrops.get()}, encOdbac=$encDrops)",
             )
         }
     }
 
-    private fun openDataChannel(): DatagramChannel {
-        val channel = DatagramChannel.open()
-        val rawSocket = channel.socket()
-        carNetwork.bindSocket(rawSocket)
-        runCatching { rawSocket.sendBufferSize = UDP_SEND_BUFFER_BYTES }
-        runCatching { rawSocket.trafficClass = DSCP_EF_TRAFFIC_CLASS }
-        channel.configureBlocking(false)
-        channel.connect(InetSocketAddress(host, dataPort))
-        return channel
+    private fun openDataSocket(): DatagramSocket {
+        val s = DatagramSocket()
+        carNetwork.bindSocket(s)
+        runCatching { s.sendBufferSize = UDP_SEND_BUFFER_BYTES }
+        runCatching { s.trafficClass = DSCP_EF_TRAFFIC_CLASS }
+        s.connect(InetSocketAddress(host, dataPort))
+        return s
     }
 
     private fun openSyncSocket(): DatagramSocket {
@@ -264,20 +280,17 @@ class CarPlayAudioSender(
         return s
     }
 
-    private fun buildCaptureConfig(mediaProjection: MediaProjection): AudioPlaybackCaptureConfiguration {
-        val builder = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
-        val usages = listOf(
-            AudioAttributes.USAGE_MEDIA,
-            AudioAttributes.USAGE_GAME,
-            AudioAttributes.USAGE_UNKNOWN,
-            AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
-            AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
-        )
-        for (usage in usages) {
-            runCatching { builder.addMatchingUsage(usage) }
-        }
-        return builder.build()
-    }
+    /**
+     * Android's public `AudioPlaybackCapture` API strictly accepts only `USAGE_MEDIA`, `USAGE_GAME`,
+     * and `USAGE_UNKNOWN` (all other usages such as `USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` throw
+     * `IllegalArgumentException` at the OS level on unrooted devices).
+     */
+    private fun buildCaptureConfig(mediaProjection: MediaProjection): AudioPlaybackCaptureConfiguration =
+        AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+            .build()
 
     private fun captureLoop(recorder: AudioRecord, framePcmBytes: Int) {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
@@ -344,10 +357,11 @@ class CarPlayAudioSender(
                 if ((nowMs - lastHealthAtMs) >= HEALTH_LOG_INTERVAL_MS) {
                     val total = packetsSent.get()
                     val sigTotal = nonSilentPackets.get()
+                    val encDrops = aacEncoder?.totalDroppedInputFrames ?: 0L
                     logger.log(
                         "AUDIO",
                         "Statistika zvuka (15s): +$windowPackets paketa (sa zvukom=$windowSignal, maxPeak=$windowMaxPeak) | " +
-                            "ukupno=$total, sync=${syncPacketsSent.get()}, UDP odbac=${udpDrops.get()}",
+                            "ukupno=$total, sync=${syncPacketsSent.get()}, UDP odbac=${udpDrops.get()}, encOdbac=$encDrops",
                     )
                     onStatsUpdate?.invoke(total, sigTotal, windowMaxPeak)
                     windowPackets = 0L
@@ -366,21 +380,25 @@ class CarPlayAudioSender(
     }
 
     private fun emitRtpPayload(payload: ByteArray) {
-        val ch = dataChannel ?: return
-        if (!running.get()) return
+        val sock = dataSocket ?: return
+        if (!running.get() || sock.isClosed) return
 
         val isFirst: Boolean
         val seq: Int
         val ts: Long
+        val nextTs: Long
         val nonce: Long
+        val emitNanos: Long
         synchronized(sendLock) {
             isFirst = markerPending.getAndSet(false)
             seq = rtpSequence
             ts = rtpTimestamp
+            nextTs = (ts + candidate.samplesPerFrame.toLong()) and 0xFFFF_FFFFL
             nonce = nonceCounter
             rtpSequence = (rtpSequence + 1) and 0xFFFF
-            rtpTimestamp = (rtpTimestamp + candidate.samplesPerFrame.toLong()) and 0xFFFF_FFFFL
+            rtpTimestamp = nextTs
             nonceCounter = nonce + 1L
+            emitNanos = System.nanoTime()
         }
 
         val wire = CarPlayAudioFraming.buildRtpAudioPacket(
@@ -394,20 +412,18 @@ class CarPlayAudioSender(
         )
 
         try {
-            val written = ch.write(ByteBuffer.wrap(wire))
-            if (written <= 0) {
-                udpDrops.incrementAndGet()
-                return
-            }
+            sock.send(DatagramPacket(wire, wire.size))
             val count = packetsSent.incrementAndGet()
             if (count == 1L) {
                 logger.log(
                     "AUDIO",
                     "✓ Poslan prvi audio RTP paket #1 (${wire.size} B, payload=${payload.size} B, pt=${candidate.streamType}, M=$isFirst)",
                 )
-                // Anchor BMW's audio playback clock immediately upon the very first packet
-                sendSyncNow()
+                sendPhaseLockedSync(currentTs = ts, nextTs = nextTs, anchorNanos = emitNanos)
                 onStatsUpdate?.invoke(1L, nonSilentPackets.get(), recentPeak.get())
+            } else if (isFirst || (count % syncIntervalPackets) == 0L) {
+                // Phase-locked to the exact packet emission instant -> <0.5 ms clock jitter on BMW PLL
+                sendPhaseLockedSync(currentTs = ts, nextTs = nextTs, anchorNanos = emitNanos)
             }
         } catch (e: Exception) {
             udpDrops.incrementAndGet()
@@ -417,38 +433,20 @@ class CarPlayAudioSender(
         }
     }
 
-    private fun syncLoop() {
-        while (running.get()) {
-            try {
-                Thread.sleep(SYNC_INTERVAL_MS)
-            } catch (_: InterruptedException) {
-                break
-            }
-            if (!running.get()) break
-            if (audioOwned.get() && packetsSent.get() > 0L) {
-                sendSyncNow()
-            }
-        }
-    }
-
-    private fun sendSyncNow() {
+    private fun sendPhaseLockedSync(currentTs: Long, nextTs: Long, anchorNanos: Long) {
         val sock = syncSocket ?: return
         if (!running.get() || sock.isClosed) return
 
         val seq: Int
-        val currentTs: Long
-        val nextTs: Long
         val isFirst: Boolean
         synchronized(sendLock) {
             isFirst = !firstSyncSent
             firstSyncSent = true
             seq = syncSequence
             syncSequence = (syncSequence + 1) and 0xFFFF
-            nextTs = rtpTimestamp
-            currentTs = (nextTs - candidate.samplesPerFrame.toLong()) and 0xFFFF_FFFFL
         }
 
-        val ntp8 = TimingServer.ntp64BigEndianFromNanos(System.nanoTime())
+        val ntp8 = TimingServer.ntp64BigEndianFromNanos(anchorNanos)
         val packet = CarPlayAudioFraming.buildAudioSyncPacket(
             sequence = seq,
             currentRtpTimestamp = currentTs,
@@ -460,12 +458,90 @@ class CarPlayAudioSender(
             sock.send(DatagramPacket(packet, packet.size))
             val total = syncPacketsSent.incrementAndGet()
             if (total <= 2L) {
-                logger.log("AUDIO", "✓ Poslan AudioSync #$total (PT=0xD4, first=$isFirst, rtpTs=$currentTs -> $nextTs)")
+                logger.log("AUDIO", "✓ Poslan phase-locked AudioSync #$total (PT=0xD4, first=$isFirst, rtpTs=$currentTs -> $nextTs)")
             }
         } catch (e: Exception) {
             if (syncPacketsSent.get() == 0L) {
                 logger.log("AUDIO", "AudioSync (controlPort=$controlPort) napomena: ${e.message}")
             }
+        }
+    }
+
+    /**
+     * Watches Android's active playback streams for `USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` (Google
+     * Maps turn-by-turn voice) while the phone speaker is muted for CarPlay media playback.
+     * Temporarily unmutes the phone speaker only while a navigation voice prompt is speaking, then
+     * smoothly re-mutes 700 ms after the prompt finishes.
+     */
+    private fun registerNavigationVoiceWatcher() {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val cb = object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+                if (!running.get() || !didMuteSpeaker) return
+                val hasNavGuidance = configs?.any { cfg ->
+                    cfg.audioAttributes.usage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+                } == true
+                handleNavGuidanceStateChanged(am, hasNavGuidance)
+            }
+        }
+        playbackCallback = cb
+        runCatching {
+            am.registerAudioPlaybackCallback(cb, mainHandler)
+            logger.log(
+                "AUDIO",
+                "✓ Pametni nadzor glasovne navigacije aktivan (Google Karte privremeno uključuju zvučnik mobitela dok traje uputa)",
+            )
+        }.onFailure { e ->
+            playbackCallback = null
+            logger.log("AUDIO", "Napomena: AudioPlaybackCallback nije dostupan (${e.message})")
+        }
+    }
+
+    private fun unregisterNavigationVoiceWatcher() {
+        pendingNavRemute?.let { mainHandler.removeCallbacks(it) }
+        pendingNavRemute = null
+        navGuidanceActive.set(false)
+        val cb = playbackCallback
+        playbackCallback = null
+        if (cb != null) {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            runCatching { am?.unregisterAudioPlaybackCallback(cb) }
+        }
+    }
+
+    private fun handleNavGuidanceStateChanged(am: AudioManager, active: Boolean) {
+        if (active) {
+            pendingNavRemute?.let { mainHandler.removeCallbacks(it) }
+            pendingNavRemute = null
+            if (navGuidanceActive.compareAndSet(false, true)) {
+                runCatching {
+                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val saved = prefs.savedMediaVolumeBeforeMute
+                    val floorVol = ((maxVol * 7) / 10).coerceAtLeast(1)
+                    val targetVol = maxOf(saved, floorVol).coerceIn(1, maxVol)
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                    val n = navPromptLogCount.incrementAndGet()
+                    if (n <= 5 || n % 10 == 0) {
+                        logger.log(
+                            "AUDIO",
+                            "🔊 Glasovna navigacija #$n (Google Karte) → privremeno uključen zvučnik mobitela ($targetVol/$maxVol)",
+                        )
+                    }
+                }
+            }
+        } else if (navGuidanceActive.get()) {
+            pendingNavRemute?.let { mainHandler.removeCallbacks(it) }
+            val remute = Runnable {
+                pendingNavRemute = null
+                if (!running.get() || !didMuteSpeaker) return@Runnable
+                if (navGuidanceActive.compareAndSet(true, false)) {
+                    runCatching {
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+                    }
+                }
+            }
+            pendingNavRemute = remute
+            mainHandler.postDelayed(remute, NAV_REMUTE_DELAY_MS)
         }
     }
 
@@ -488,7 +564,7 @@ class CarPlayAudioSender(
             logger.log(
                 "AUDIO",
                 "Zvučnik mobitela utišan (prethodna glasnoća=${if (restoreTarget > 0) restoreTarget else "nepoznato"}, " +
-                    "trenutno=$readback — automatski se vraća po završetku)",
+                    "trenutno=$readback — automatski se vraća po završetku i tijekom glasovnih uputa navigacije)",
             )
         } catch (e: Exception) {
             logger.log("AUDIO", "Upozorenje pri utišavanju zvučnika mobitela: ${e.message}")

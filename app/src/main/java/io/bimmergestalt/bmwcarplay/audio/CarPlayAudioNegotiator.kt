@@ -31,7 +31,8 @@ object CarPlayAudioNegotiator {
     const val SPF_PCM = 352
     const val SPF_AAC_LC = 1024
 
-    const val DEFAULT_LATENCY_MS = 100
+    const val DEFAULT_LATENCY_MS = 125
+    const val MIN_WIRELESS_BUFFER_LATENCY_MS = 125
     const val MIN_LATENCY_MS = 20
     const val MAX_LATENCY_MS = 250
 
@@ -191,7 +192,7 @@ object CarPlayAudioNegotiator {
         }?.outputLatencyMicros
         if (byType == null) return DEFAULT_LATENCY_MS
         val ms = (byType / 1_000L).toInt()
-        return ms.coerceIn(MIN_LATENCY_MS, MAX_LATENCY_MS)
+        return maxOf(ms, MIN_WIRELESS_BUFFER_LATENCY_MS).coerceIn(MIN_LATENCY_MS, MAX_LATENCY_MS)
     }
 
     /**

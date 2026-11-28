@@ -53,7 +53,9 @@ class CarPlayVideoSender(
     }
 
     companion object {
-        private const val VIDEO_BITRATE_BPS = 6_500_000
+        // 4.2 Mbps for 1280×480 (0.61 MP) keeps text/maps razor-sharp while leaving wide 2.4 GHz headroom for audio
+        private const val VIDEO_BITRATE_BPS = 4_200_000
+        private const val DSCP_AF41_TRAFFIC_CLASS = 0x88 // WMM Video priority (strictly below Audio's 0xB8 WMM Voice)
         private const val KEEPALIVE_INTERVAL_MS = 1_000L
         private const val REPEAT_FRAME_AFTER_US = 100_000L // 100 ms -> min 10 fps when static
     }
@@ -95,6 +97,7 @@ class CarPlayVideoSender(
         return try {
             val s = carNetwork.socketFactory.createSocket()
             s.tcpNoDelay = true
+            runCatching { s.trafficClass = DSCP_AF41_TRAFFIC_CLASS }
             s.soTimeout = 10_000
             s.connect(InetSocketAddress(host, dataPort), 5_000)
             socket = s
@@ -204,7 +207,7 @@ class CarPlayVideoSender(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
             setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
         }
 
     private fun drainLoop() {

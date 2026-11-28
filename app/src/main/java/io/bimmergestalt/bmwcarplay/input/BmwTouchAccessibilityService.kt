@@ -1,24 +1,28 @@
 package io.bimmergestalt.bmwcarplay.input
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Lightweight Android AccessibilityService enabling live BMW touchscreen & iDrive back-channel
- * control over mirrored Android apps (Google Maps, Waze, Spotify, etc.) without root.
+ * control over mirrored Android apps (Google Maps, Waze, Spotify, TuneIn, etc.) without root.
  *
  * Capabilities:
- * - Streaming touch injection (`tap`, live `drag/pan`, `long-press`) via [TouchGestureEngine]
- *   and `StrokeDescription.continueStroke(...)`.
+ * - Hybrid atomic-tap + live-streaming-drag touch injection via [TouchGestureEngine] targeting
+ *   [Display.DEFAULT_DISPLAY] explicitly (never ambiguous with our VirtualDisplay).
  * - Global system navigation (`GLOBAL_ACTION_BACK`, `GLOBAL_ACTION_HOME`).
  * - Background Activity Launch (BAL)-exempt app launching when tapping icons in the BMW CarPlay Dock.
  * - Passive foreground package tracking (`TYPE_WINDOW_STATE_CHANGED`) so the CarPlay Dock highlights
@@ -34,17 +38,43 @@ class BmwTouchAccessibilityService : AccessibilityService() {
         private val _isActive = MutableStateFlow(false)
         val isActive: StateFlow<Boolean> = _isActive.asStateFlow()
 
+        private val _canPerformGestures = MutableStateFlow(false)
+        val canPerformGestures: StateFlow<Boolean> = _canPerformGestures.asStateFlow()
+
         private val _foregroundPackage = MutableStateFlow<String?>(null)
         val foregroundPackage: StateFlow<String?> = _foregroundPackage.asStateFlow()
+
+        @Volatile
+        private var diagnosticLogger: DiagnosticLogger? = null
+
+        fun attachLogger(logger: DiagnosticLogger?) {
+            diagnosticLogger = logger
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var currentStroke: GestureDescription.StrokeDescription? = null
+    private var lastStrokeEndX: Float = 0f
+    private var lastStrokeEndY: Float = 0f
+    private val gestureDispatchCount = AtomicInteger(0)
+    private val gestureCancelCount = AtomicInteger(0)
+    private val gestureFailCount = AtomicInteger(0)
 
     private val gestureEngine = TouchGestureEngine(
         nowMs = SystemClock::uptimeMillis,
-        onStartStroke = { x, y, durationMs, willContinue ->
-            dispatchInitialStrokeOnMain(x, y, durationMs, willContinue)
+        scheduleTimer = { delayMs, onFire ->
+            val runnable = Runnable { onFire() }
+            mainHandler.postDelayed(runnable, delayMs)
+            TouchGestureEngine.Cancellable { mainHandler.removeCallbacks(runnable) }
+        },
+        onTap = { x, y, durationMs ->
+            dispatchAtomicTapOnMain(x, y, durationMs)
+        },
+        onSwipe = { fromX, fromY, toX, toY, durationMs ->
+            dispatchAtomicSwipeOnMain(fromX, fromY, toX, toY, durationMs)
+        },
+        onStartStroke = { fromX, fromY, toX, toY, durationMs, willContinue ->
+            dispatchInitialStrokeOnMain(fromX, fromY, toX, toY, durationMs, willContinue)
         },
         onContinueStroke = { fromX, fromY, toX, toY, durationMs, willContinue ->
             dispatchContinuedStrokeOnMain(fromX, fromY, toX, toY, durationMs, willContinue)
@@ -58,6 +88,13 @@ class BmwTouchAccessibilityService : AccessibilityService() {
 
         override fun onCancelled(gestureDescription: GestureDescription?) {
             currentStroke = null
+            val cancels = gestureCancelCount.incrementAndGet()
+            if (cancels <= 10 || cancels % 10 == 0) {
+                diagnosticLogger?.log(
+                    "DODIR",
+                    "⚠ Android prekinuo gestu (onCancelled #$cancels) — resetiram stanje dodira",
+                )
+            }
             gestureEngine.onStrokeCancelled()
         }
     }
@@ -65,7 +102,17 @@ class BmwTouchAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        val caps = runCatching { serviceInfo?.capabilities ?: 0 }.getOrDefault(0)
+        val hasGestures = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+        _canPerformGestures.value = hasGestures
         _isActive.value = true
+        gestureDispatchCount.set(0)
+        gestureCancelCount.set(0)
+        gestureFailCount.set(0)
+        diagnosticLogger?.log(
+            "DODIR",
+            "✓ Usluga Pristupačnosti spojena (canPerformGestures=$hasGestures, caps=0x${caps.toString(16)})",
+        )
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -120,27 +167,73 @@ class BmwTouchAccessibilityService : AccessibilityService() {
         true
     }.getOrDefault(false)
 
-    private fun dispatchInitialStrokeOnMain(
-        x: Float,
-        y: Float,
-        durationMs: Long,
-        willContinue: Boolean,
-    ): Boolean {
+    private fun dispatchAtomicTapOnMain(x: Float, y: Float, durationMs: Long): Boolean {
         val safeX = x.coerceAtLeast(0f)
         val safeY = y.coerceAtLeast(0f)
         val path = Path().apply {
             moveTo(safeX, safeY)
-            lineTo(safeX, safeY)
         }
+        val stroke = GestureDescription.StrokeDescription(
+            path,
+            0L,
+            durationMs.coerceAtLeast(1L),
+            false,
+        )
+        currentStroke = null
+        return submitGesture(stroke, label = "TAP (${safeX.toInt()},${safeY.toInt()}) ${durationMs}ms")
+    }
+
+    private fun dispatchAtomicSwipeOnMain(
+        fromX: Float,
+        fromY: Float,
+        toX: Float,
+        toY: Float,
+        durationMs: Long,
+    ): Boolean {
+        val sx = fromX.coerceAtLeast(0f)
+        val sy = fromY.coerceAtLeast(0f)
+        val ex = toX.coerceAtLeast(0f)
+        val ey = toY.coerceAtLeast(0f)
+        val path = buildStrokePath(sx, sy, ex, ey)
+        val stroke = GestureDescription.StrokeDescription(
+            path,
+            0L,
+            durationMs.coerceAtLeast(1L),
+            false,
+        )
+        currentStroke = null
+        return submitGesture(
+            stroke,
+            label = "SWIPE (${sx.toInt()},${sy.toInt()})→(${ex.toInt()},${ey.toInt()}) ${durationMs}ms",
+        )
+    }
+
+    private fun dispatchInitialStrokeOnMain(
+        fromX: Float,
+        fromY: Float,
+        toX: Float,
+        toY: Float,
+        durationMs: Long,
+        willContinue: Boolean,
+    ): Boolean {
+        val sx = fromX.coerceAtLeast(0f)
+        val sy = fromY.coerceAtLeast(0f)
+        val ex = toX.coerceAtLeast(0f)
+        val ey = toY.coerceAtLeast(0f)
+        val path = buildStrokePath(sx, sy, ex, ey)
         val stroke = GestureDescription.StrokeDescription(
             path,
             0L,
             durationMs.coerceAtLeast(1L),
             willContinue,
         )
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
         currentStroke = if (willContinue) stroke else null
-        val ok = runCatching { dispatchGesture(gesture, gestureCallback, mainHandler) }.getOrDefault(false)
+        lastStrokeEndX = ex
+        lastStrokeEndY = ey
+        val ok = submitGesture(
+            stroke,
+            label = "DRAG-START (${sx.toInt()},${sy.toInt()})→(${ex.toInt()},${ey.toInt()}) cont=$willContinue",
+        )
         if (!ok) {
             currentStroke = null
         }
@@ -156,24 +249,74 @@ class BmwTouchAccessibilityService : AccessibilityService() {
         willContinue: Boolean,
     ): Boolean {
         val prev = currentStroke ?: return false
-        val path = Path().apply {
-            moveTo(fromX.coerceAtLeast(0f), fromY.coerceAtLeast(0f))
-            lineTo(toX.coerceAtLeast(0f), toY.coerceAtLeast(0f))
-        }
+        // Guarantee bitwise match with previous stroke's exact end point as required by StrokeDescription.continueStroke
+        val sx = lastStrokeEndX
+        val sy = lastStrokeEndY
+        val ex = toX.coerceAtLeast(0f)
+        val ey = toY.coerceAtLeast(0f)
+        val path = buildStrokePath(sx, sy, ex, ey)
         val nextStroke = runCatching {
             prev.continueStroke(path, 0L, durationMs.coerceAtLeast(1L), willContinue)
+        }.onFailure { e ->
+            diagnosticLogger?.log("DODIR", "⚠ continueStroke iznimka (${fromX.toInt()},${fromY.toInt()}): ${e.message}")
         }.getOrNull() ?: run {
             currentStroke = null
             return false
         }
-        val gesture = GestureDescription.Builder().addStroke(nextStroke).build()
         currentStroke = if (willContinue) nextStroke else null
-        val ok = runCatching { dispatchGesture(gesture, gestureCallback, mainHandler) }.getOrDefault(false)
+        lastStrokeEndX = ex
+        lastStrokeEndY = ey
+        val ok = submitGesture(
+            nextStroke,
+            label = if (!willContinue) "DRAG-END (${ex.toInt()},${ey.toInt()})" else null,
+        )
         if (!ok) {
             currentStroke = null
         }
         return ok
     }
+
+    private fun submitGesture(
+        stroke: GestureDescription.StrokeDescription,
+        label: String?,
+    ): Boolean {
+        val gesture = GestureDescription.Builder()
+            .setDisplayId(Display.DEFAULT_DISPLAY)
+            .addStroke(stroke)
+            .build()
+        val ok = runCatching {
+            dispatchGesture(gesture, gestureCallback, mainHandler)
+        }.onFailure { e ->
+            val fails = gestureFailCount.incrementAndGet()
+            if (fails <= 10 || fails % 10 == 0) {
+                diagnosticLogger?.log("DODIR", "✗ dispatchGesture iznimka (#$fails): ${e.message}")
+            }
+        }.getOrDefault(false)
+
+        if (ok) {
+            val n = gestureDispatchCount.incrementAndGet()
+            if (label != null && (n <= 12 || n % 40 == 0)) {
+                diagnosticLogger?.log("DODIR", "✓ Gesta #$n: $label")
+            }
+        } else {
+            val fails = gestureFailCount.incrementAndGet()
+            if (fails <= 10 || fails % 10 == 0) {
+                diagnosticLogger?.log(
+                    "DODIR",
+                    "✗ dispatchGesture vratio FALSE (#$fails, ${label ?: "CONT"}, canPerformGestures=${_canPerformGestures.value}) — provjeri Pristupačnost u Postavkama!",
+                )
+            }
+        }
+        return ok
+    }
+
+    private fun buildStrokePath(fromX: Float, fromY: Float, toX: Float, toY: Float): Path =
+        Path().apply {
+            moveTo(fromX, fromY)
+            if (fromX != toX || fromY != toY) {
+                lineTo(toX, toY)
+            }
+        }
 
     private fun cleanupState() {
         currentStroke = null
@@ -182,5 +325,6 @@ class BmwTouchAccessibilityService : AccessibilityService() {
             instance = null
         }
         _isActive.value = false
+        _canPerformGestures.value = false
     }
 }

@@ -34,7 +34,7 @@
     <string name="accessibility_restricted_tip">Samsung Android 13–17: ako je prekidač siv, prvo klikni Info → ⋮ (gore desno) → Dopusti ograničene postavke.</string>
     <string name="switch_carplay_audio">Zvuk aplikacija na BMW zvučnike (CarPlay Wi-Fi)</string>
     <string name="switch_mute_phone_audio">Utišaj zvučnik mobitela dok svira u BMW-u</string>
-    <string name="audio_capture_hint">Hvata zvuk aplikacija (Karte, Spotify, TuneIn) bez mikrofona. Ako na S25 zvuk bude tih kad je utišan, isključi utišavanje mobitela.</string>
+    <string name="audio_capture_hint">Glazba/radio (TuneIn, Spotify, YouTube) idu na BMW zvučnike bez mikrofona. Google Karte glasovnu navigaciju Android štiti od hvatanja — kad je mobitel utišan, aplikacija ga automatski kratko pojača dok Karte govore uputu.</string>
     <string name="switch_auto_connect">Automatski spoji pri otvaranju (1 klik / Samsung Rutine)</string>
 
     <!-- Settings card -->

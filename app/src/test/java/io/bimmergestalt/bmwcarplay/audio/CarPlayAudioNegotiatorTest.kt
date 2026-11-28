@@ -41,13 +41,13 @@ class CarPlayAudioNegotiatorTest {
         assertEquals(48_000, first.sampleRate)
         assertEquals(2, first.channels)
         assertEquals(1024, first.samplesPerFrame)
-        assertEquals(65, first.latencyMs)
+        assertEquals(CarPlayAudioNegotiator.MIN_WIRELESS_BUFFER_LATENCY_MS, first.latencyMs)
 
         val second = candidates[1]
         assertEquals(102L, second.streamType)
         assertEquals(CarPlayAudioNegotiator.FORMAT_AAC_LC_44K_STEREO, second.audioFormatBit)
         assertEquals(44_100, second.sampleRate)
-        assertEquals(65, second.latencyMs)
+        assertEquals(CarPlayAudioNegotiator.MIN_WIRELESS_BUFFER_LATENCY_MS, second.latencyMs)
     }
 
     @Test
