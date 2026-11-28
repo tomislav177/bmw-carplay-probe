@@ -10,6 +10,7 @@ import io.bimmergestalt.bmwcarplay.airplay.BinaryPlist
 import io.bimmergestalt.bmwcarplay.airplay.crypto.AirPlayCrypto
 import io.bimmergestalt.bmwcarplay.airplay.crypto.AirPlayPairingClient
 import io.bimmergestalt.bmwcarplay.airplay.crypto.RtspControlCipher
+import io.bimmergestalt.bmwcarplay.audio.AudioOwnershipStateMachine
 import io.bimmergestalt.bmwcarplay.audio.CarPlayAudioNegotiator
 import io.bimmergestalt.bmwcarplay.audio.CarPlayAudioSender
 import io.bimmergestalt.bmwcarplay.config.ProbePrefs
@@ -153,6 +154,12 @@ class CarPlayRtspSession(
     @Volatile
     private var sessionTakesAudio: Boolean = true
 
+    @Volatile
+    private var sessionPrefs: ProbePrefs? = null
+
+    @Volatile
+    private var audioOwnership: AudioOwnershipStateMachine = AudioOwnershipStateMachine(carPlayAudioConfigured = false)
+
     private val videoSenderRef = AtomicReference<CarPlayVideoSender?>(null)
     private val audioSenderRef = AtomicReference<CarPlayAudioSender?>(null)
     private val rendererRef = AtomicReference<TestPatternRenderer?>(null)
@@ -178,6 +185,11 @@ class CarPlayRtspSession(
         mirrorRendererRef.get()?.updateConfig(config)
     }
 
+    /** Live-toggles phone speaker muting mid-session without restarting CarPlay. */
+    fun setMutePhoneSpeaker(enabled: Boolean) {
+        audioSenderRef.get()?.setMutePhoneSpeakerEnabled(enabled)
+    }
+
     /**
      * Runs the complete Phase 2A/4A/4B CarPlay video + audio bring-up synchronously on the calling worker thread.
      */
@@ -199,6 +211,7 @@ class CarPlayRtspSession(
         onStageUpdate: (detailHr: String) -> Unit,
         onVideoStarted: (display: DisplayNegotiation) -> Unit,
         onAudioStatusChanged: (statusHr: String?) -> Unit,
+        onAudioWarningChanged: (warningHr: String?) -> Unit = {},
         onStatsUpdate: (framesSent: Long, fps: Int) -> Unit,
         onFailure: (reasonHr: String) -> Unit,
         onEnded: (reasonHr: String) -> Unit,
@@ -206,7 +219,9 @@ class CarPlayRtspSession(
         stop()
         resetSessionCounters()
         running.set(true)
+        sessionPrefs = prefs
         sessionTakesAudio = audioEnabled && videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR
+        audioOwnership = AudioOwnershipStateMachine(carPlayAudioConfigured = sessionTakesAudio)
 
         val resolvedAddr = try {
             resolveAddressWithScope(hostStr, carNetInfo.interfaceName)
@@ -412,9 +427,14 @@ class CarPlayRtspSession(
                     screenCaptureManager = screenCaptureManager,
                     mutePhoneSpeaker = mutePhoneSpeaker,
                     onAudioStatusChanged = onAudioStatusChanged,
+                    onAudioWarningChanged = onAudioWarningChanged,
                 )
             } else {
                 onAudioStatusChanged(null)
+                onAudioWarningChanged(null)
+            }
+            if (preparedAudio == null) {
+                audioOwnership = AudioOwnershipStateMachine(carPlayAudioConfigured = false)
             }
             if (!running.get()) return
 
@@ -504,6 +524,7 @@ class CarPlayRtspSession(
                             )
                         } else {
                             preparedAudio.sender.stop()
+                            audioOwnership = AudioOwnershipStateMachine(carPlayAudioConfigured = false)
                             onAudioStatusChanged("zvuk nije pokrenut")
                             logger.log("AUDIO", "Upozorenje: audio sender se nije mogao pokrenuti — nastavljam samo s videom")
                         }
@@ -1145,7 +1166,11 @@ class CarPlayRtspSession(
 
             "requestUI" -> {
                 val url = params?.get("url")?.toString().orEmpty()
-                logger.log("CARPLAY-EVENT", "RX BMW requestUI (url='$url') → vraćam CarPlay zaslon (modesChanged + IDR)!")
+                logger.log(
+                    "CARPLAY-EVENT",
+                    "RX BMW requestUI (url='$url', includeAudio=${audioOwnership.shouldIncludeAudioInScreenReclaim}) " +
+                        "params=${BinaryPlist.formatReadable(params, "  ")}",
+                )
                 reclaimDisplayAfterMenu("requestUI")
             }
 
@@ -1163,15 +1188,20 @@ class CarPlayRtspSession(
                         2L -> audioTransferType = tType
                     }
                 }
-                when (audioTransferType) {
-                    1L, 3L -> audioSenderRef.get()?.setAudioOwned(false)
-                    4L -> audioSenderRef.get()?.setAudioOwned(true)
+                logger.log(
+                    "CARPLAY-EVENT",
+                    "RX BMW changeModes (reason='$reasonStr', screen=$screenTransferType, audio=$audioTransferType) " +
+                        "params=${BinaryPlist.formatReadable(params, "  ")}",
+                )
+                if (audioTransferType != null) {
+                    val actions = audioOwnership.onCarAudioTransfer(audioTransferType!!)
+                    executeOwnershipActions(actions)
                 }
                 when {
                     screenTransferType == 4L || reasonStr.equals("eNOTIFICATION_DONE", ignoreCase = true) -> {
                         logger.log(
                             "CARPLAY-EVENT",
-                            "RX BMW changeModes ($reasonStr, screen=$screenTransferType, audio=$audioTransferType) → vraćam CarPlay zaslon + IDR!",
+                            "Vraćam CarPlay zaslon + IDR (includeAudio=${audioOwnership.shouldIncludeAudioInScreenReclaim}, takenByCar=${audioOwnership.takenByCar})",
                         )
                         reclaimDisplayAfterMenu("changeModes:$reasonStr")
                     }
@@ -1179,14 +1209,7 @@ class CarPlayRtspSession(
                     screenTransferType == 1L || screenTransferType == 3L -> {
                         logger.log(
                             "CARPLAY-EVENT",
-                            "RX BMW changeModes ($reasonStr, screen=$screenTransferType, audio=$audioTransferType) — BMW privremeno preuzeo zaslon (sesija ostaje aktivna)",
-                        )
-                    }
-
-                    else -> {
-                        logger.log(
-                            "CARPLAY-EVENT",
-                            "RX BMW changeModes ($reasonStr, screen=$screenTransferType, audio=$audioTransferType) params=${BinaryPlist.formatReadable(params, "  ")}",
+                            "BMW privremeno preuzeo zaslon (screen=$screenTransferType, sesija ostaje aktivna)",
                         )
                     }
                 }
@@ -1216,6 +1239,129 @@ class CarPlayRtspSession(
         }
     }
 
+    private fun executeOwnershipActions(actions: List<AudioOwnershipStateMachine.Action>) {
+        for (action in actions) {
+            when (action) {
+                is AudioOwnershipStateMachine.Action.PauseRtp -> {
+                    audioSenderRef.get()?.setRtpPaused(true, action.reason)
+                }
+
+                is AudioOwnershipStateMachine.Action.ResumeRtp -> {
+                    audioSenderRef.get()?.setRtpPaused(false, action.reason)
+                }
+
+                AudioOwnershipStateMachine.Action.PausePhoneMediaAndRestoreSpeaker -> {
+                    audioSenderRef.get()?.onCarTookMainAudio()
+                }
+
+                AudioOwnershipStateMachine.Action.MutePhoneSpeakerIfEnabled -> {
+                    audioSenderRef.get()?.onCarPlayRegainedMainAudio()
+                }
+
+                AudioOwnershipStateMachine.Action.OptionalReplyAudioTakenByAccessory -> {
+                    if (sessionPrefs?.replyToAudioChangeModes == true) {
+                        sendExperimentalAudioTakenReply()
+                    }
+                }
+
+                AudioOwnershipStateMachine.Action.SendRetakeAudioModesChanged -> {
+                    // Handled directly inside attemptUserInitiatedAudioRetake()
+                }
+            }
+        }
+    }
+
+    private fun sendExperimentalAudioTakenReply() {
+        Thread({
+            if (!running.get()) return@Thread
+            try {
+                val resources = listOf(
+                    linkedMapOf<String, Any?>("resourceID" to 1L, "entity" to 1L, "permanentEntity" to 1L),
+                    linkedMapOf<String, Any?>("resourceID" to 2L, "entity" to 2L, "permanentEntity" to 2L),
+                )
+                val body = BinaryPlist.encode(
+                    linkedMapOf(
+                        "type" to "modesChanged",
+                        "params" to linkedMapOf(
+                            "appStates" to listOf(
+                                linkedMapOf<String, Any?>("appStateID" to 2L, "entity" to 0L),
+                                linkedMapOf<String, Any?>("appStateID" to 3L, "entity" to 0L),
+                                linkedMapOf<String, Any?>("appStateID" to 1L, "entity" to 0L, "speechMode" to -1L),
+                            ),
+                            "resources" to resources,
+                        ),
+                    ),
+                )
+                val (statusLine, _, respBody) = sendRtspRequest(
+                    method = "POST",
+                    path = "/command",
+                    body = body,
+                    contentType = "application/x-apple-binary-plist",
+                    timeoutMs = 5_000,
+                )
+                val parsedResp = if (respBody.isNotEmpty()) {
+                    runCatching { BinaryPlist.formatReadable(BinaryPlist.parse(respBody), "  ") }.getOrNull()
+                } else {
+                    null
+                }
+                logger.log(
+                    "CARPLAY-RTSP",
+                    "EXP TX modesChanged (mainAudio=entity2/BMW) -> [$statusLine] resp=${respBody.size} B" +
+                        if (parsedResp != null) " $parsedResp" else "",
+                )
+            } catch (e: Exception) {
+                if (running.get()) {
+                    logger.log("CARPLAY-RTSP", "EXP modesChanged (entity2) greška: ${e.message}")
+                }
+            }
+        }, "carplay-exp-modes-reply").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun attemptUserInitiatedAudioRetake(reason: String) {
+        if (!running.get()) return
+        val actions = audioOwnership.onUserInitiatedRetakeStarted()
+        if (actions.isEmpty()) return
+
+        Thread({
+            if (!running.get()) return@Thread
+            try {
+                logger.log("AUDIO", "Pokušavam vratiti CarPlay zvuk od BMW-a ($reason) — mobitel ostaje odutišan do potvrde BMW-a")
+                val ok = sendModesChanged(includeAudio = true, reasonTag = "audio-retake:$reason")
+                if (!ok) {
+                    audioOwnership.onRetakeRejected()
+                    logger.log("AUDIO", "BMW nije prihvatio povrat zvuka (non-200) — mobitel ostaje odutišan")
+                    return@Thread
+                }
+                // Hard safety rule: wait 1.2 s confirmation window to ensure BMW does not counter-take
+                // before muting the phone speaker.
+                try {
+                    Thread.sleep(1_200L)
+                } catch (_: InterruptedException) {
+                    audioOwnership.onRetakeRejected()
+                    return@Thread
+                }
+                if (!running.get()) return@Thread
+                if (audioOwnership.reclaimPending) {
+                    val confirmedActions = audioOwnership.onRetakeConfirmed()
+                    executeOwnershipActions(confirmedActions)
+                } else {
+                    logger.log("AUDIO", "BMW je odbio/ponovno preuzeo zvuk u prozoru potvrde — mobitel ostaje odutišan")
+                }
+            } catch (e: Exception) {
+                audioOwnership.onRetakeRejected()
+                if (running.get()) {
+                    logger.log("AUDIO", "Greška pri povratu CarPlay zvuka: ${e.message} — mobitel ostaje odutišan")
+                }
+            }
+        }, "carplay-audio-retake").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     @Volatile
     private var lastReclaimAtMs: Long = 0L
 
@@ -1224,14 +1370,12 @@ class CarPlayRtspSession(
         val now = SystemClock.uptimeMillis()
         if (now - lastReclaimAtMs < 300L) return
         lastReclaimAtMs = now
+        val includeAudio = audioOwnership.shouldIncludeAudioInScreenReclaim
         Thread({
             if (!running.get()) return@Thread
             try {
-                sendModesChanged()
+                sendModesChanged(includeAudio = includeAudio, reasonTag = "reclaim:$sourceTag")
                 videoSenderRef.get()?.requestKeyFrame()
-                if (sessionTakesAudio) {
-                    audioSenderRef.get()?.setAudioOwned(true)
-                }
             } catch (e: Exception) {
                 if (running.get()) {
                     logger.log("CARPLAY-EVENT", "Upozorenje pri povratku zaslona ($sourceTag): ${e.message}")
@@ -1245,10 +1389,13 @@ class CarPlayRtspSession(
 
     // ---- Step 5: modesChanged, Screen Stream SETUP #2, Audio Stream SETUP #3, RECORD ----
 
-    private fun sendModesChanged() {
+    private fun sendModesChanged(
+        includeAudio: Boolean = sessionTakesAudio,
+        reasonTag: String = "initial",
+    ): Boolean {
         val resources = ArrayList<Map<String, Any?>>().apply {
             add(linkedMapOf<String, Any?>("resourceID" to 1L, "entity" to 1L, "permanentEntity" to 1L))
-            if (sessionTakesAudio) {
+            if (includeAudio) {
                 add(linkedMapOf<String, Any?>("resourceID" to 2L, "entity" to 1L, "permanentEntity" to 1L))
             }
         }
@@ -1277,14 +1424,16 @@ class CarPlayRtspSession(
         } else {
             null
         }
+        val ok = statusLine.contains("200")
         logger.log(
             "CARPLAY-RTSP",
-            "POST /command modesChanged (mainScreen=take, mainAudio=${if (sessionTakesAudio) "take" else "BMW radio"}) -> [$statusLine] resp=${respBody.size} B" +
+            "POST /command modesChanged [$reasonTag] (mainScreen=take, mainAudio=${if (includeAudio) "take" else "ostaje BMW FM/radio"}) -> [$statusLine] resp=${respBody.size} B" +
                 if (parsedResp != null) " $parsedResp" else "",
         )
-        if (!statusLine.contains("200")) {
+        if (!ok) {
             logErrorBody("POST /command modesChanged", respBody)
         }
+        return ok
     }
 
     private data class PreparedAudioStream(
@@ -1305,6 +1454,7 @@ class CarPlayRtspSession(
         screenCaptureManager: ScreenCaptureManager,
         mutePhoneSpeaker: Boolean,
         onAudioStatusChanged: (String?) -> Unit,
+        onAudioWarningChanged: (String?) -> Unit,
     ): PreparedAudioStream? {
         if (sharedSecret == null) {
             logger.log("AUDIO", "Preskačem CarPlay zvuk: sesija nije HomeKit kriptirana (nema dijeljene tajne)")
@@ -1429,6 +1579,10 @@ class CarPlayRtspSession(
                     streamKey = audioKey,
                     mutePhoneSpeaker = mutePhoneSpeaker,
                     logger = logger,
+                    onDrmSilenceWarning = onAudioWarningChanged,
+                    onUserMediaPlaybackRequested = {
+                        attemptUserInitiatedAudioRetake("korisnik pokrenuo medij na mobitelu")
+                    },
                 )
                 return PreparedAudioStream(candidate, setupResp, sender)
             } catch (e: Exception) {
@@ -1563,6 +1717,7 @@ class CarPlayRtspSession(
     private fun startFeedbackLoop() {
         Thread({
             var count = 0
+            var consecutiveTimeouts = 0
             while (running.get() && controlSocket?.isClosed == false) {
                 try {
                     val (status, _, body) = sendRtspRequest(
@@ -1572,10 +1727,24 @@ class CarPlayRtspSession(
                         contentType = null,
                         timeoutMs = 5_000,
                     )
+                    consecutiveTimeouts = 0
                     count++
                     if (count <= 3 || count % 15 == 0) {
                         logger.log("CARPLAY-KA", "RTSP POST /feedback #$count -> [$status] (${body.size} B)")
                     }
+                } catch (e: SocketTimeoutException) {
+                    consecutiveTimeouts++
+                    if (running.get() && RtspMessageMatching.shouldContinueAfterFeedbackTimeout(consecutiveTimeouts)) {
+                        logger.log(
+                            "CARPLAY-KA",
+                            "⚠ Prolazni RTSP /feedback timeout #$consecutiveTimeouts/${RtspMessageMatching.DEFAULT_MAX_CONSECUTIVE_FEEDBACK_TIMEOUTS} — nastavljam keep-alive",
+                        )
+                        continue
+                    }
+                    if (running.get()) {
+                        logger.log("CARPLAY-KA", "RTSP /feedback prekinut nakon $consecutiveTimeouts uzastopnih timeouta: ${e.message}")
+                    }
+                    break
                 } catch (e: Exception) {
                     if (running.get()) {
                         logger.log("CARPLAY-KA", "RTSP /feedback prekinut: ${e.message}")
@@ -1632,11 +1801,11 @@ class CarPlayRtspSession(
         timeoutMs: Int = 10_000,
     ): Triple<String, Map<String, String>, ByteArray> = synchronized(rtspLock) {
         val sock = controlSocket ?: throw IOException("RTSP kontrolni socket nije otvoren")
-        sock.soTimeout = timeoutMs
+        val sentCseq = ++controlCseq
 
         val head = buildString {
             append("$method $path RTSP/1.0\r\n")
-            append("CSeq: ${++controlCseq}\r\n")
+            append("CSeq: $sentCseq\r\n")
             append("User-Agent: $USER_AGENT\r\n")
             if (contentType != null) {
                 append("Content-Type: $contentType\r\n")
@@ -1658,19 +1827,42 @@ class CarPlayRtspSession(
 
         val input = sock.getInputStream()
         val readBuf = ByteArray(8192)
+        val deadlineMs = SystemClock.uptimeMillis() + timeoutMs.toLong()
         while (true) {
             val extracted = extractRtspMessages(controlPlainLeftover)
             if (extracted.messages.isNotEmpty()) {
-                val first = extracted.messages.first()
-                // Preserve any extra pipelined messages after the first one
+                val summaries = extracted.messages.map {
+                    RtspMessageMatching.MessageSummary(it.firstLine, it.cseq?.trim()?.toIntOrNull())
+                }
+                val selection = RtspMessageMatching.selectResponse(summaries, expectedCseq = sentCseq)
+                for (staleIdx in selection.skippedStaleIndices) {
+                    val stale = extracted.messages[staleIdx]
+                    logger.log(
+                        "CARPLAY-RTSP",
+                        "Preskačem zakasnjeli RTSP odgovor CSeq=${stale.cseq} (${stale.firstLine}, ${stale.body.size} B) — čekam CSeq=$sentCseq ($method $path)",
+                    )
+                }
+
+                // Preserve any remaining unconsumed messages and partial trailing bytes
                 val tail = ByteArrayOutputStream()
-                for (extraIdx in 1 until extracted.messages.size) {
+                for (extraIdx in selection.remainingStartIndex until extracted.messages.size) {
                     tail.write(extracted.messages[extraIdx].rawBytes)
                 }
                 tail.write(extracted.remaining)
                 controlPlainLeftover = tail.toByteArray()
-                return@synchronized Triple(first.firstLine, first.headers, first.body)
+
+                val matchedIdx = selection.matchedIndex
+                if (matchedIdx != null) {
+                    val matched = extracted.messages[matchedIdx]
+                    return@synchronized Triple(matched.firstLine, matched.headers, matched.body)
+                }
             }
+
+            val remainingMs = (deadlineMs - SystemClock.uptimeMillis()).toInt()
+            if (remainingMs <= 0) {
+                throw SocketTimeoutException("Read timed out čekajući RTSP CSeq=$sentCseq ($method $path)")
+            }
+            sock.soTimeout = remainingMs
 
             val n = input.read(readBuf)
             if (n < 0) throw IOException("BMW zatvorio RTSP kontrolni socket (EOF) čekajući odgovor na $method $path")

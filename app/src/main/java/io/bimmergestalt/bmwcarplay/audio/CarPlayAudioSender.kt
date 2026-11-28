@@ -1,8 +1,12 @@
 package io.bimmergestalt.bmwcarplay.audio
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
@@ -14,6 +18,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.view.KeyEvent
+import android.widget.Toast
+import androidx.core.content.ContextCompat
 import io.bimmergestalt.bmwcarplay.airplay.rtsp.TimingServer
 import io.bimmergestalt.bmwcarplay.config.ProbePrefs
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
@@ -28,20 +35,25 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * CarPlay Realtime Audio sender (`Phone → BMW`) over `carNetwork` UDP RTP + ChaCha20-Poly1305.
  *
- * Captures internal media audio (TuneIn, Spotify, YouTube Music, podcasts, games, etc.) using
- * Android's `AudioPlaybackCapture` API (`USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`) on the active
+ * Captures internal media audio (TuneIn, NewPipe, YouTube, podcasts, etc.) using Android's
+ * `AudioPlaybackCapture` API (`USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`) on the active
  * [MediaProjection] token, encodes to raw AAC-LC (`type=102`, 1024 samples/frame — verified for
  * BMW `HU_ENTRYNAV2`) or streams raw PCM16-LE (`type=100`, 352 samples/frame), and sends
  * phase-locked 20-byte `PT=0xD4` [CarPlayAudioFraming] sync packets anchored to the exact packet
- * emission `System.nanoTime()` matching [TimingServer] (eliminating ±21 ms async sync jitter).
+ * emission `System.nanoTime()` matching [TimingServer].
  *
- * Smart Navigation Voice Auto-Unmute:
- * Android's public `AudioPlaybackCapture` API blocks `USAGE_ASSISTANCE_NAVIGATION_GUIDANCE`
- * (used by Google Maps turn-by-turn voice) at the OS level on unrooted phones. When the user
- * enables `mutePhoneSpeaker`, this sender monitors active playback via
- * [AudioManager.AudioPlaybackCallback]: the instant Google Maps starts speaking navigation
- * guidance, it temporarily restores the phone speaker so the driver hears directions clearly
- * (while music auto-ducks), and re-mutes the phone speaker 700 ms after the prompt ends.
+ * v0.6.0 Audio Safety & Ownership Controls:
+ * - Clean phone speaker muting using `ADJUST_MUTE` (with index-0 fallback) and synchronous
+ *   disk persistence so the phone never gets stuck muted after a crash, disconnect, or update.
+ * - Live toggling of phone speaker muting mid-session.
+ * - Ownership-aware FM/DAB handoff: when BMW takes `mainAudio` (`transferType=1`), pauses phone
+ *   media (`AUDIOFOCUS_GAIN` + `KEYCODE_MEDIA_PAUSE`) before restoring phone speaker volume,
+ *   and detects user-initiated resume via permanent `AUDIOFOCUS_LOSS` + active media confirmation.
+ * - Temporary phone speaker unmute for `USAGE_ASSISTANT` (Google Assistant / Bixby) since
+ *   assistant audio cannot be captured and shares the media volume group.
+ * - Volume-key guard: 1st press re-mutes with a reminder toast; 2nd press within 3 s unlocks
+ *   the phone speaker for the rest of the session.
+ * - DRM silence detection via [DrmSilenceDetector] (warns when Spotify/Netflix blocks capture).
  */
 class CarPlayAudioSender(
     private val context: Context,
@@ -52,26 +64,48 @@ class CarPlayAudioSender(
     private val controlPort: Int,
     private val candidate: CarPlayAudioNegotiator.AudioStreamCandidate,
     private val streamKey: ByteArray,
-    private val mutePhoneSpeaker: Boolean,
+    mutePhoneSpeaker: Boolean,
     private val logger: DiagnosticLogger,
     private val onStatsUpdate: ((packetsSent: Long, nonSilentPackets: Long, peak: Int) -> Unit)? = null,
+    private val onDrmSilenceWarning: ((warningHr: String?) -> Unit)? = null,
+    private val onUserMediaPlaybackRequested: (() -> Unit)? = null,
 ) {
     companion object {
         private const val UDP_SEND_BUFFER_BYTES = 256 * 1024
         private const val DSCP_EF_TRAFFIC_CLASS = 0xB8 // WMM Voice priority over video bursts
         private const val HEALTH_LOG_INTERVAL_MS = 15_000L
-        private const val NAV_REMUTE_DELAY_MS = 700L
+        private const val ASSISTANT_REMUTE_DELAY_MS = 650L
+        private const val VOLUME_EVENT_IGNORE_WINDOW_MS = 600L
+        private const val VOLUME_DOUBLE_PRESS_WINDOW_MS = 3_000L
+        private const val FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS = 2_500L
+        private const val MEDIA_PAUSE_SETTLE_MS = 180L
+        private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
     }
 
     private val running = AtomicBoolean(false)
-    private val audioOwned = AtomicBoolean(true)
+    private val rtpPaused = AtomicBoolean(false)
     private val markerPending = AtomicBoolean(true)
+
+    private val userMuteEnabled = AtomicBoolean(mutePhoneSpeaker)
+    private val carOwnsAudio = AtomicBoolean(false)
+    private val speakerMutedNow = AtomicBoolean(false)
+    private val volumeGuardDisabledForSession = AtomicBoolean(false)
+    private val assistantActive = AtomicBoolean(false)
+    private val activeMediaPlayerPresent = AtomicBoolean(false)
+    private val holdingPauseFocus = AtomicBoolean(false)
 
     private val packetsSent = AtomicLong(0L)
     private val nonSilentPackets = AtomicLong(0L)
     private val udpDrops = AtomicLong(0L)
     private val syncPacketsSent = AtomicLong(0L)
     private val recentPeak = AtomicInteger(0)
+    private val ignoreVolumeEventUntilMs = AtomicLong(0L)
+    private val lastVolumeKeyPressMs = AtomicLong(0L)
+    private val focusLossRetakeDeadlineMs = AtomicLong(0L)
+    private val assistantLogCount = AtomicInteger(0)
+
+    private val drmSilenceDetector = DrmSilenceDetector()
 
     private val syncIntervalPackets: Long =
         (candidate.sampleRate / candidate.samplesPerFrame.coerceAtLeast(1)).toLong().coerceAtLeast(10L)
@@ -103,33 +137,125 @@ class CarPlayAudioSender(
     @Volatile
     private var aacEncoder: AacLcAudioEncoder? = null
 
-    @Volatile
-    private var didMuteSpeaker = false
-
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val navGuidanceActive = AtomicBoolean(false)
-    private val navPromptLogCount = AtomicInteger(0)
-    private var pendingNavRemute: Runnable? = null
+    private var pendingAssistantRemute: Runnable? = null
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
+    private var volumeReceiver: BroadcastReceiver? = null
+    private var pauseFocusRequest: AudioFocusRequest? = null
 
     private val sendLock = Any()
+    private val muteLock = Any()
 
     val isRunning: Boolean get() = running.get()
     val totalPacketsSent: Long get() = packetsSent.get()
 
+    private val pauseFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (!running.get()) return@OnAudioFocusChangeListener
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS && carOwnsAudio.get()) {
+            holdingPauseFocus.set(false)
+            val deadline = SystemClock.uptimeMillis() + FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS
+            focusLossRetakeDeadlineMs.set(deadline)
+            logger.log(
+                "AUDIO",
+                "Detektiran trajni AUDIOFOCUS_LOSS dok BMW drži zvuk (FM) — čekam potvrdu aktivnog medija za povrat CarPlay zvuka",
+            )
+            // If playback callback already saw an active media player, trigger immediately
+            if (activeMediaPlayerPresent.get()) {
+                maybeTriggerConfirmedRetake()
+            }
+        }
+    }
+
     /**
-     * Updates BMW `mainAudio` ownership state from `changeModes` events.
-     * When BMW borrows/takes audio (e.g. radio/parking sensors), RTP emission pauses cleanly;
-     * when ownership returns, the next RTP packet sets the Marker bit to re-anchor BMW's buffer.
+     * Pauses or resumes RTP emission (e.g., on BMW `borrow`/`take` vs `unborrow`/`untake`).
+     * When resuming, marks the next RTP packet with the Marker bit to re-anchor BMW's buffer.
      */
-    fun setAudioOwned(owned: Boolean) {
-        val prev = audioOwned.getAndSet(owned)
-        if (prev != owned) {
-            if (owned) {
+    fun setRtpPaused(paused: Boolean, reason: String) {
+        val prev = rtpPaused.getAndSet(paused)
+        if (prev != paused) {
+            if (!paused) {
                 markerPending.set(true)
-                logger.log("AUDIO", "Vlasništvo zvuka vraćeno na CarPlay → nastavljam slanje RTP zvuka")
+                drmSilenceDetector.reset()
+                logger.log("AUDIO", "Nastavljam slanje RTP zvuka ($reason)")
             } else {
-                logger.log("AUDIO", "BMW privremeno preuzeo zvuk → pauziram slanje RTP paketa")
+                drmSilenceDetector.reset()
+                onDrmSilenceWarning?.invoke(null)
+                logger.log("AUDIO", "Pauziram slanje RTP paketa ($reason)")
+            }
+        }
+    }
+
+    /**
+     * Called when BMW explicitly takes `mainAudio` (`transferType=1`, e.g. user chose FM/DAB radio).
+     * Pauses active phone media first (so TuneIn doesn't blast out of the phone speaker), holds
+     * audio focus to detect user resume later, and restores phone speaker volume so navigation
+     * voice prompts remain audible on the phone while FM radio plays.
+     */
+    fun onCarTookMainAudio() {
+        carOwnsAudio.set(true)
+        cancelPendingAssistantRemute()
+        assistantActive.set(false)
+        drmSilenceDetector.reset()
+        onDrmSilenceWarning?.invoke(null)
+
+        Thread({
+            if (!running.get()) return@Thread
+            pausePhoneMedia(holdFocus = true, reason = "BMW preuzeo zvuk (FM radio)")
+            try {
+                Thread.sleep(MEDIA_PAUSE_SETTLE_MS)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            if (!running.get() || !carOwnsAudio.get()) return@Thread
+            synchronized(muteLock) {
+                if (speakerMutedNow.get() || prefs.volumeMutedByApp || prefs.savedMediaVolumeBeforeMute > 0) {
+                    restorePhoneMediaSpeakerLocked(reason = "BMW preuzeo zvuk (FM radio — navigacija čujna na mobitelu)")
+                }
+            }
+        }, "carplay-audio-car-take").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /**
+     * Called when BMW releases `mainAudio` (`transferType=2`) or confirms our CarPlay audio re-take.
+     * Releases any held pause focus and re-mutes the phone speaker if the user mute switch is ON.
+     */
+    fun onCarPlayRegainedMainAudio() {
+        carOwnsAudio.set(false)
+        focusLossRetakeDeadlineMs.set(0L)
+        abandonPauseFocus()
+        synchronized(muteLock) {
+            if (running.get() && userMuteEnabled.get() && !volumeGuardDisabledForSession.get()) {
+                mutePhoneMediaSpeakerLocked(initial = false)
+            }
+        }
+    }
+
+    /**
+     * Live-toggles phone speaker muting during an active CarPlay session.
+     * Respects the safety invariant: never mutes the phone while BMW owns audio (FM radio).
+     */
+    fun setMutePhoneSpeakerEnabled(enabled: Boolean) {
+        userMuteEnabled.set(enabled)
+        if (!running.get()) return
+        synchronized(muteLock) {
+            if (enabled) {
+                volumeGuardDisabledForSession.set(false)
+                if (carOwnsAudio.get()) {
+                    logger.log(
+                        "AUDIO",
+                        "Utišavanje mobitela uključeno — primijenit će se čim se zvuk vrati s BMW FM radija na CarPlay",
+                    )
+                } else if (!speakerMutedNow.get()) {
+                    mutePhoneMediaSpeakerLocked(initial = false)
+                }
+            } else {
+                cancelPendingAssistantRemute()
+                if (speakerMutedNow.get() || prefs.volumeMutedByApp || prefs.savedMediaVolumeBeforeMute > 0) {
+                    restorePhoneMediaSpeakerLocked(reason = "korisnik isključio utišavanje mobitela")
+                }
             }
         }
     }
@@ -196,16 +322,26 @@ class CarPlayAudioSender(
 
             audioRecord = recorder
             running.set(true)
+            rtpPaused.set(false)
             markerPending.set(true)
             firstSyncSent = false
-            navGuidanceActive.set(false)
-            navPromptLogCount.set(0)
+            carOwnsAudio.set(false)
+            assistantActive.set(false)
+            volumeGuardDisabledForSession.set(false)
+            focusLossRetakeDeadlineMs.set(0L)
+            lastVolumeKeyPressMs.set(0L)
+            assistantLogCount.set(0)
+            drmSilenceDetector.reset()
 
-            if (mutePhoneSpeaker) {
-                mutePhoneMediaSpeaker()
-                registerNavigationVoiceWatcher()
-            } else {
-                logger.log("AUDIO", "Zvučnik mobitela nije utišan (korisnička postavka)")
+            registerPlaybackWatcher()
+            registerVolumeKeyGuard()
+
+            synchronized(muteLock) {
+                if (userMuteEnabled.get()) {
+                    mutePhoneMediaSpeakerLocked(initial = true)
+                } else {
+                    logger.log("AUDIO", "Zvučnik mobitela nije utišan (korisnička postavka)")
+                }
             }
 
             logger.log(
@@ -234,7 +370,12 @@ class CarPlayAudioSender(
     @Synchronized
     fun stop() {
         val wasRunning = running.getAndSet(false)
-        unregisterNavigationVoiceWatcher()
+        unregisterPlaybackWatcher()
+        unregisterVolumeKeyGuard()
+        cancelPendingAssistantRemute()
+        assistantActive.set(false)
+        focusLossRetakeDeadlineMs.set(0L)
+        onDrmSilenceWarning?.invoke(null)
 
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
@@ -250,9 +391,20 @@ class CarPlayAudioSender(
         runCatching { syncSocket?.close() }
         syncSocket = null
 
-        if (didMuteSpeaker) {
-            restorePhoneMediaSpeaker()
+        val shouldPauseBeforeRestore =
+            (speakerMutedNow.get() || prefs.volumeMutedByApp) &&
+                (activeMediaPlayerPresent.get() || nonSilentPackets.get() > 0L)
+        if (shouldPauseBeforeRestore) {
+            pausePhoneMedia(holdFocus = false, reason = "kraj CarPlay sesije")
+            runCatching { Thread.sleep(150L) }
         }
+
+        synchronized(muteLock) {
+            if (speakerMutedNow.get() || prefs.volumeMutedByApp || prefs.savedMediaVolumeBeforeMute > 0) {
+                restorePhoneMediaSpeakerLocked(reason = "završetak CarPlay sesije")
+            }
+        }
+        abandonPauseFocus()
 
         if (wasRunning) {
             logger.log(
@@ -322,7 +474,7 @@ class CarPlayAudioSender(
                 if (peak > windowMaxPeak) windowMaxPeak = peak
                 recentPeak.set(peak)
 
-                val hasSignal = peak > 8
+                val hasSignal = peak > DrmSilenceDetector.DEFAULT_SIGNAL_PEAK_THRESHOLD
                 if (hasSignal) {
                     nonSilentPackets.incrementAndGet()
                     windowSignal++
@@ -335,8 +487,26 @@ class CarPlayAudioSender(
                     }
                 }
 
-                if (!audioOwned.get()) {
+                val nowMs = SystemClock.uptimeMillis()
+
+                if (rtpPaused.get()) {
                     continue
+                }
+
+                when (drmSilenceDetector.onCaptureSample(nowMs, activeMediaPlayerPresent.get(), peak)) {
+                    DrmSilenceDetector.Event.DRM_SILENCE_DETECTED -> {
+                        val warnMsg =
+                            "Aktivna aplikacija blokira snimanje zvuka (DRM, npr. Spotify) — Android bez root-a ne dopušta slanje tog zvuka u BMW."
+                        logger.log("AUDIO", "⚠ $warnMsg")
+                        onDrmSilenceWarning?.invoke(warnMsg)
+                    }
+
+                    DrmSilenceDetector.Event.SIGNAL_RECOVERED -> {
+                        logger.log("AUDIO", "✓ Zvuk aplikacije ponovno čujan — uklanjam DRM upozorenje")
+                        onDrmSilenceWarning?.invoke(null)
+                    }
+
+                    DrmSilenceDetector.Event.NONE -> Unit
                 }
 
                 when (candidate.codec) {
@@ -353,7 +523,6 @@ class CarPlayAudioSender(
                     }
                 }
 
-                val nowMs = SystemClock.uptimeMillis()
                 if ((nowMs - lastHealthAtMs) >= HEALTH_LOG_INTERVAL_MS) {
                     val total = packetsSent.get()
                     val sigTotal = nonSilentPackets.get()
@@ -467,119 +636,316 @@ class CarPlayAudioSender(
         }
     }
 
-    /**
-     * Watches Android's active playback streams for `USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` (Google
-     * Maps turn-by-turn voice) while the phone speaker is muted for CarPlay media playback.
-     * Temporarily unmutes the phone speaker only while a navigation voice prompt is speaking, then
-     * smoothly re-mutes 700 ms after the prompt finishes.
-     */
-    private fun registerNavigationVoiceWatcher() {
+    // ---- AudioPlaybackCallback: Media Presence, Assistant Temporary Unmute & FM Resume Confirmation ----
+
+    private fun registerPlaybackWatcher() {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val cb = object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-                if (!running.get() || !didMuteSpeaker) return
-                val hasNavGuidance = configs?.any { cfg ->
-                    cfg.audioAttributes.usage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
-                } == true
-                handleNavGuidanceStateChanged(am, hasNavGuidance)
+                if (!running.get()) return
+                val list = configs.orEmpty()
+                val hasMedia = list.any { cfg ->
+                    val usage = cfg.audioAttributes.usage
+                    usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
+                }
+                activeMediaPlayerPresent.set(hasMedia)
+
+                if (hasMedia && carOwnsAudio.get()) {
+                    maybeTriggerConfirmedRetake()
+                }
+
+                val hasAssistant = list.any { cfg ->
+                    cfg.audioAttributes.usage == AudioAttributes.USAGE_ASSISTANT
+                }
+                handleAssistantStateChanged(am, hasAssistant)
             }
         }
         playbackCallback = cb
         runCatching {
             am.registerAudioPlaybackCallback(cb, mainHandler)
-            logger.log(
-                "AUDIO",
-                "✓ Pametni nadzor glasovne navigacije aktivan (Google Karte privremeno uključuju zvučnik mobitela dok traje uputa)",
-            )
         }.onFailure { e ->
             playbackCallback = null
             logger.log("AUDIO", "Napomena: AudioPlaybackCallback nije dostupan (${e.message})")
         }
     }
 
-    private fun unregisterNavigationVoiceWatcher() {
-        pendingNavRemute?.let { mainHandler.removeCallbacks(it) }
-        pendingNavRemute = null
-        navGuidanceActive.set(false)
+    private fun unregisterPlaybackWatcher() {
         val cb = playbackCallback
         playbackCallback = null
+        activeMediaPlayerPresent.set(false)
         if (cb != null) {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             runCatching { am?.unregisterAudioPlaybackCallback(cb) }
         }
     }
 
-    private fun handleNavGuidanceStateChanged(am: AudioManager, active: Boolean) {
-        if (active) {
-            pendingNavRemute?.let { mainHandler.removeCallbacks(it) }
-            pendingNavRemute = null
-            if (navGuidanceActive.compareAndSet(false, true)) {
-                runCatching {
-                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                    val saved = prefs.savedMediaVolumeBeforeMute
-                    val floorVol = ((maxVol * 7) / 10).coerceAtLeast(1)
-                    val targetVol = maxOf(saved, floorVol).coerceIn(1, maxVol)
-                    am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-                    val n = navPromptLogCount.incrementAndGet()
-                    if (n <= 5 || n % 10 == 0) {
-                        logger.log(
-                            "AUDIO",
-                            "🔊 Glasovna navigacija #$n (Google Karte) → privremeno uključen zvučnik mobitela ($targetVol/$maxVol)",
-                        )
-                    }
-                }
-            }
-        } else if (navGuidanceActive.get()) {
-            pendingNavRemute?.let { mainHandler.removeCallbacks(it) }
-            val remute = Runnable {
-                pendingNavRemute = null
-                if (!running.get() || !didMuteSpeaker) return@Runnable
-                if (navGuidanceActive.compareAndSet(true, false)) {
-                    runCatching {
-                        am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-                    }
-                }
-            }
-            pendingNavRemute = remute
-            mainHandler.postDelayed(remute, NAV_REMUTE_DELAY_MS)
+    private fun maybeTriggerConfirmedRetake() {
+        val deadline = focusLossRetakeDeadlineMs.get()
+        if (deadline <= 0L) return
+        if (SystemClock.uptimeMillis() > deadline) {
+            focusLossRetakeDeadlineMs.set(0L)
+            return
+        }
+        if (focusLossRetakeDeadlineMs.compareAndSet(deadline, 0L)) {
+            logger.log(
+                "AUDIO",
+                "✓ Potvrđen aktivni medij nakon AUDIOFOCUS_LOSS — tražim povrat CarPlay zvuka od BMW-a",
+            )
+            onUserMediaPlaybackRequested?.invoke()
         }
     }
 
-    private fun mutePhoneMediaSpeaker() {
+    private fun handleAssistantStateChanged(am: AudioManager, active: Boolean) {
+        if (active) {
+            cancelPendingAssistantRemute()
+            if (assistantActive.compareAndSet(false, true)) {
+                synchronized(muteLock) {
+                    if (speakerMutedNow.get() && !carOwnsAudio.get()) {
+                        ignoreVolumeEventUntilMs.set(SystemClock.uptimeMillis() + VOLUME_EVENT_IGNORE_WINDOW_MS)
+                        applyRawUnmute(am, prefs.savedMediaVolumeBeforeMute)
+                        val n = assistantLogCount.incrementAndGet()
+                        if (n <= 5 || n % 10 == 0) {
+                            logger.log("AUDIO", "🔊 Detektiran Google Asistent/Bixby #$n → privremeno odutišan zvučnik mobitela")
+                        }
+                    }
+                }
+            }
+        } else if (assistantActive.get()) {
+            cancelPendingAssistantRemute()
+            val remute = Runnable {
+                pendingAssistantRemute = null
+                if (!running.get()) return@Runnable
+                if (assistantActive.compareAndSet(true, false)) {
+                    synchronized(muteLock) {
+                        if (speakerMutedNow.get() && !carOwnsAudio.get() && userMuteEnabled.get() && !volumeGuardDisabledForSession.get()) {
+                            ignoreVolumeEventUntilMs.set(SystemClock.uptimeMillis() + VOLUME_EVENT_IGNORE_WINDOW_MS)
+                            applyRawMute(am)
+                        }
+                    }
+                }
+            }
+            pendingAssistantRemute = remute
+            mainHandler.postDelayed(remute, ASSISTANT_REMUTE_DELAY_MS)
+        }
+    }
+
+    private fun cancelPendingAssistantRemute() {
+        pendingAssistantRemute?.let { mainHandler.removeCallbacks(it) }
+        pendingAssistantRemute = null
+    }
+
+    // ---- Volume-Key Guard (1st press re-mutes + toast; 2nd press within 3s respects user intent) ----
+
+    private fun registerVolumeKeyGuard() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (!running.get()) return
+                if (intent?.action != ACTION_VOLUME_CHANGED) return
+                val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1)
+                if (streamType != AudioManager.STREAM_MUSIC) return
+                if (SystemClock.uptimeMillis() < ignoreVolumeEventUntilMs.get()) return
+                if (!speakerMutedNow.get() || carOwnsAudio.get() || assistantActive.get() || volumeGuardDisabledForSession.get()) {
+                    return
+                }
+
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+                val muted = am.isStreamMute(AudioManager.STREAM_MUSIC)
+                val vol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (muted || vol == 0) return
+
+                val now = SystemClock.uptimeMillis()
+                val prev = lastVolumeKeyPressMs.getAndSet(now)
+                if (prev > 0L && (now - prev) <= VOLUME_DOUBLE_PRESS_WINDOW_MS) {
+                    volumeGuardDisabledForSession.set(true)
+                    synchronized(muteLock) {
+                        speakerMutedNow.set(false)
+                        prefs.volumeMutedByApp = false
+                        prefs.savedMediaVolumeBeforeMute = -1
+                    }
+                    logger.log(
+                        "AUDIO",
+                        "Korisnik dvaput pojačao glasnoću na mobitelu (vol=$vol) — poštujem odabir i isključujem čuvanje utišavanja za ovu sesiju",
+                    )
+                    showToastOnMain("Zvučnik mobitela otključan za ovu sesiju")
+                } else {
+                    synchronized(muteLock) {
+                        if (speakerMutedNow.get() && !carOwnsAudio.get() && !volumeGuardDisabledForSession.get()) {
+                            ignoreVolumeEventUntilMs.set(SystemClock.uptimeMillis() + VOLUME_EVENT_IGNORE_WINDOW_MS)
+                            applyRawMute(am)
+                        }
+                    }
+                    logger.log(
+                        "AUDIO",
+                        "Tipka glasnoće na mobitelu pritisnuta (1×) → ponovno utišano (koristi kotačić u BMW-u)",
+                    )
+                    showToastOnMain("Za glasnoću koristi kotačić u BMW-u (pritisni opet za zvuk na mobitelu)")
+                }
+            }
+        }
+        volumeReceiver = receiver
+        runCatching {
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                IntentFilter(ACTION_VOLUME_CHANGED),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+        }.onFailure { e ->
+            volumeReceiver = null
+            logger.log("AUDIO", "Napomena: nadzor tipki glasnoće nije dostupan (${e.message})")
+        }
+    }
+
+    private fun unregisterVolumeKeyGuard() {
+        val receiver = volumeReceiver
+        volumeReceiver = null
+        if (receiver != null) {
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+    }
+
+    private fun showToastOnMain(message: String) {
+        mainHandler.post {
+            runCatching {
+                Toast.makeText(context.applicationContext, message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // ---- Media Pause & Audio Focus Helpers ----
+
+    private fun pausePhoneMedia(holdFocus: Boolean, reason: String) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .setWillPauseWhenDucked(false)
+                .setAcceptsDelayedFocusGain(false)
+                .setOnAudioFocusChangeListener(pauseFocusListener, mainHandler)
+                .build()
+            val res = am.requestAudioFocus(req)
+            if (holdFocus) {
+                pauseFocusRequest?.let { old -> runCatching { am.abandonAudioFocusRequest(old) } }
+                pauseFocusRequest = req
+                holdingPauseFocus.set(res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            } else {
+                // Brief gain + dispatch pause, then immediately abandon after caller settles
+                pauseFocusRequest?.let { old -> runCatching { am.abandonAudioFocusRequest(old) } }
+                pauseFocusRequest = req
+                holdingPauseFocus.set(false)
+            }
+            dispatchPauseMediaKey(am)
+            logger.log("AUDIO", "Pauziram medije na mobitelu ($reason, focus=$res, hold=$holdFocus)")
+        }.onFailure { e ->
+            logger.log("AUDIO", "Napomena pri pauziranju medija ($reason): ${e.message}")
+        }
+    }
+
+    private fun abandonPauseFocus() {
+        val req = pauseFocusRequest ?: return
+        pauseFocusRequest = null
+        holdingPauseFocus.set(false)
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching { am.abandonAudioFocusRequest(req) }
+    }
+
+    // ---- Speaker Mute & Restore (ADJUST_MUTE with index-0 fallback + synchronous commit) ----
+
+    private fun mutePhoneMediaSpeakerLocked(initial: Boolean) {
         try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             val saved = prefs.savedMediaVolumeBeforeMute
+            // Always prefer a fresh positive user volume over any stale persisted value
             val restoreTarget = when {
-                saved > 0 -> saved
                 current > 0 -> current
+                saved > 0 -> saved
                 else -> -1
             }
             if (restoreTarget > 0) {
                 prefs.savedMediaVolumeBeforeMute = restoreTarget
             }
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-            didMuteSpeaker = true
-            val readback = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            prefs.volumeMutedByApp = true
+            ignoreVolumeEventUntilMs.set(SystemClock.uptimeMillis() + VOLUME_EVENT_IGNORE_WINDOW_MS)
+            val modeLabel = applyRawMute(am)
+            speakerMutedNow.set(true)
+            val readbackVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val readbackMuted = am.isStreamMute(AudioManager.STREAM_MUSIC)
             logger.log(
                 "AUDIO",
-                "Zvučnik mobitela utišan (prethodna glasnoća=${if (restoreTarget > 0) restoreTarget else "nepoznato"}, " +
-                    "trenutno=$readback — automatski se vraća po završetku i tijekom glasovnih uputa navigacije)",
+                "Zvučnik mobitela utišan (${if (initial) "start" else "aktivirano"}, način=$modeLabel, " +
+                    "prethodna=${if (restoreTarget > 0) restoreTarget else "nepoznato"}, " +
+                    "readback vol=$readbackVol/muted=$readbackMuted)",
             )
         } catch (e: Exception) {
             logger.log("AUDIO", "Upozorenje pri utišavanju zvučnika mobitela: ${e.message}")
         }
     }
 
-    private fun restorePhoneMediaSpeaker() {
-        didMuteSpeaker = false
-        restoreSavedMediaVolumeIfNeeded(context, prefs, logger)
+    private fun restorePhoneMediaSpeakerLocked(reason: String) {
+        speakerMutedNow.set(false)
+        ignoreVolumeEventUntilMs.set(SystemClock.uptimeMillis() + VOLUME_EVENT_IGNORE_WINDOW_MS)
+        restoreSavedMediaVolumeIfNeeded(
+            context = context,
+            prefs = prefs,
+            logger = logger,
+            pauseMediaFirst = false,
+            reason = reason,
+        )
     }
 
     object VolumeRestorer {
-        fun restoreIfNeeded(context: Context, prefs: ProbePrefs, logger: DiagnosticLogger? = null) {
-            restoreSavedMediaVolumeIfNeeded(context, prefs, logger)
+        fun restoreIfNeeded(
+            context: Context,
+            prefs: ProbePrefs,
+            logger: DiagnosticLogger? = null,
+            pauseMediaFirst: Boolean = false,
+            reason: String = "sigurnosni povrat",
+        ) {
+            restoreSavedMediaVolumeIfNeeded(
+                context = context,
+                prefs = prefs,
+                logger = logger,
+                pauseMediaFirst = pauseMediaFirst,
+                reason = reason,
+            )
         }
+    }
+}
+
+private fun applyRawMute(am: AudioManager): String {
+    runCatching {
+        am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+    }
+    if (am.isStreamMute(AudioManager.STREAM_MUSIC) || am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+        return "ADJUST_MUTE"
+    }
+    am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+    return "INDEX_0"
+}
+
+private fun applyRawUnmute(am: AudioManager, savedVol: Int) {
+    if (am.isStreamMute(AudioManager.STREAM_MUSIC)) {
+        runCatching {
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+        }
+    }
+    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+    if (savedVol > 0 && am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, savedVol.coerceIn(1, maxVol), 0)
+    }
+}
+
+private fun dispatchPauseMediaKey(am: AudioManager) {
+    val now = SystemClock.uptimeMillis()
+    runCatching {
+        am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+        am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
     }
 }
 
@@ -587,17 +953,42 @@ private fun restoreSavedMediaVolumeIfNeeded(
     context: Context,
     prefs: ProbePrefs,
     logger: DiagnosticLogger?,
+    pauseMediaFirst: Boolean,
+    reason: String,
 ) {
+    val wasMutedByApp = prefs.volumeMutedByApp
     val saved = prefs.savedMediaVolumeBeforeMute
-    if (saved <= 0) return
-    prefs.savedMediaVolumeBeforeMute = -1
+    if (!wasMutedByApp && saved <= 0) return
+
     try {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        val target = saved.coerceIn(1, maxVol)
-        am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
-        logger?.log("AUDIO", "✓ Vraćena glasnoća zvučnika mobitela na $target/$maxVol")
+        if (pauseMediaFirst) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .build()
+            runCatching { am.requestAudioFocus(req) }
+            dispatchPauseMediaKey(am)
+            runCatching { Thread.sleep(120L) }
+            runCatching { am.abandonAudioFocusRequest(req) }
+        }
+
+        prefs.volumeMutedByApp = false
+        prefs.savedMediaVolumeBeforeMute = -1
+
+        applyRawUnmute(am, saved)
+        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val finalVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val stillMuted = am.isStreamMute(AudioManager.STREAM_MUSIC)
+        logger?.log(
+            "AUDIO",
+            "✓ Vraćena glasnoća zvučnika mobitela ($reason) → $finalVol/$maxVol (muted=$stillMuted)",
+        )
     } catch (e: Exception) {
-        logger?.log("AUDIO", "Upozorenje pri vraćanju glasnoće mobitela: ${e.message}")
+        logger?.log("AUDIO", "Upozorenje pri vraćanju glasnoće mobitela ($reason): ${e.message}")
     }
 }

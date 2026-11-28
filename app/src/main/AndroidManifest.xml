@@ -82,9 +82,19 @@
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
             <meta-data
-                android:name="android.accessibilityservice.accessibilityservice"
+                android:name="android.accessibilityservice"
                 android:resource="@xml/bmw_accessibility_service" />
         </service>
+
+        <!-- Zero-overhead volume restore safety net if process dies/updates while phone speaker was muted -->
+        <receiver
+            android:name=".audio.AudioVolumeRestoreReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

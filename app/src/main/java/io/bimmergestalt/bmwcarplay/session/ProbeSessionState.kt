@@ -15,6 +15,7 @@ data class ProbeSessionState(
     val waitingForForegroundWifi: Boolean = false,
     val phase2VerdictHr: String? = null,
     val mediaProjectionActive: Boolean = false,
+    val audioWarningHr: String? = null,
 ) {
     enum class StepStatus {
         WAITING,

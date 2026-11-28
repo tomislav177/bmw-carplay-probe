@@ -47,6 +47,8 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:focusable="true"
+                android:focusableInTouchMode="true"
                 android:orientation="vertical"
                 android:padding="12dp">
 
@@ -380,6 +382,19 @@
                                 android:text="@string/audio_capture_hint"
                                 android:textColor="@color/status_waiting"
                                 android:textSize="11sp" />
+
+                            <TextView
+                                android:id="@+id/txtAudioWarning"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:layout_marginBottom="4dp"
+                                android:background="@color/status_warning_bg"
+                                android:padding="8dp"
+                                android:textColor="@color/status_warning"
+                                android:textSize="12sp"
+                                android:textStyle="bold"
+                                android:visibility="gone" />
                         </LinearLayout>
 
                         <com.google.android.material.materialswitch.MaterialSwitch
@@ -697,6 +712,12 @@
                                 android:layout_height="wrap_content"
                                 android:text="@string/switch_keep_screen_on" />
 
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switchReplyAudioChangeModes"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/switch_reply_audio_change_modes" />
+
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnManualWifiTest"
                                 style="@style/Widget.Material3.Button.OutlinedButton"
@@ -796,6 +817,9 @@
                             android:layout_height="320dp"
                             android:layout_marginTop="8dp"
                             android:background="@color/log_bg"
+                            android:descendantFocusability="blocksDescendants"
+                            android:focusable="false"
+                            android:focusableInTouchMode="false"
                             android:nestedScrollingEnabled="true"
                             android:padding="10dp">
 
@@ -803,10 +827,12 @@
                                 android:id="@+id/txtLiveLog"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
+                                android:focusable="false"
+                                android:focusableInTouchMode="false"
                                 android:fontFamily="monospace"
                                 android:text="@string/log_empty_placeholder"
                                 android:textColor="@color/log_text"
-                                android:textIsSelectable="true"
+                                android:textIsSelectable="false"
                                 android:textSize="11sp" />
                         </ScrollView>
                     </LinearLayout>

@@ -2,6 +2,7 @@ package io.bimmergestalt.bmwcarplay
 
 import android.app.Application
 import android.util.Log
+import io.bimmergestalt.bmwcarplay.audio.CarPlayAudioSender
 import io.bimmergestalt.bmwcarplay.config.ProbePrefs
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
 import io.bimmergestalt.bmwcarplay.session.ProbeOrchestrator
@@ -32,6 +33,15 @@ class ProbeApp : Application() {
         // Capture any unexpected fatal crash directly into the active session log on disk
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                CarPlayAudioSender.VolumeRestorer.restoreIfNeeded(
+                    context = this,
+                    prefs = prefs,
+                    logger = logger,
+                    pauseMediaFirst = true,
+                    reason = "rušenje aplikacije (${throwable::class.java.simpleName})",
+                )
+            }
             runCatching {
                 logger.log(
                     "CRASH",

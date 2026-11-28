@@ -210,6 +210,28 @@ class ProbeForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val app = application as? ProbeApp
+        if (app != null) {
+            if (app.orchestrator.state.value.isRunning) {
+                app.logger.log("SESIJA", "Aplikacija uklonjena iz nedavnih zadataka (onTaskRemoved) — uredno zaustavljam sesiju i vraćam glasnoću")
+                app.orchestrator.stop()
+            } else {
+                io.bimmergestalt.bmwcarplay.audio.CarPlayAudioSender.VolumeRestorer.restoreIfNeeded(
+                    context = this,
+                    prefs = app.prefs,
+                    logger = app.logger,
+                    pauseMediaFirst = true,
+                    reason = "zatvaranje aplikacije (onTaskRemoved)",
+                )
+            }
+        }
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         stateCollectJob?.cancel()
         serviceScope.cancel()
@@ -218,6 +240,15 @@ class ProbeForegroundService : Service() {
             app.orchestrator.stop()
         } else {
             app?.orchestrator?.clearMediaProjection()
+        }
+        if (app != null) {
+            io.bimmergestalt.bmwcarplay.audio.CarPlayAudioSender.VolumeRestorer.restoreIfNeeded(
+                context = this,
+                prefs = app.prefs,
+                logger = app.logger,
+                pauseMediaFirst = true,
+                reason = "gašenje foreground servisa (onDestroy)",
+            )
         }
         releaseWakeLock()
         super.onDestroy()

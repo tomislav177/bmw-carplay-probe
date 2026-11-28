@@ -28,7 +28,6 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
-import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -62,6 +61,8 @@ import io.bimmergestalt.bmwcarplay.mirror.ScreenCaptureManager
 import io.bimmergestalt.bmwcarplay.service.ProbeForegroundService
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -73,6 +74,9 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val CROP_STEP_PX = 5
+        private const val MAX_UI_LOG_LINES = 300
+        private const val LOG_UI_THROTTLE_MS = 200L
+        private const val LOG_FOLLOW_BOTTOM_SLOP_PX = 48
     }
 
     private sealed class PendingSessionStart {
@@ -102,6 +106,7 @@ class MainActivity : AppCompatActivity() {
     private var advancedExpanded = false
     private var pendingStart: PendingSessionStart? = null
     private var mediaProjectionPromptInFlight = false
+    private var autoFollowLog = true
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -166,17 +171,27 @@ class MainActivity : AppCompatActivity() {
         binding.txtHeaderSubtitle.text =
             "Faza 4B · v${BuildConfig.VERSION_NAME} · Zrcaljenje + CarPlay Dock + Zvuk (HU_ENTRYNAV2)"
         if (!app.orchestrator.state.value.isRunning) {
-            CarPlayAudioSender.VolumeRestorer.restoreIfNeeded(this, app.prefs, app.logger)
+            CarPlayAudioSender.VolumeRestorer.restoreIfNeeded(
+                context = this,
+                prefs = app.prefs,
+                logger = app.logger,
+                pauseMediaFirst = false,
+                reason = "pokretanje aplikacije",
+            )
         }
 
         setupStepViews()
         setupMirrorAndDockCardUi()
         setupSettingsUi()
         setupActionButtons()
+        setupLogAutoFollow()
         applyKeepScreenOn(app.prefs.keepScreenOn)
         refreshPermissionsUi()
         refreshBondedCars()
-        refreshAccessibilityUi(BmwTouchAccessibilityService.isActive.value)
+        refreshAccessibilityUi(
+            active = BmwTouchAccessibilityService.isActive.value,
+            canPerformGestures = BmwTouchAccessibilityService.canPerformGestures.value,
+        )
         observeFlows()
 
         if (savedInstanceState == null) {
@@ -194,7 +209,10 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissionsUi()
         refreshBondedCars()
-        refreshAccessibilityUi(BmwTouchAccessibilityService.isActive.value)
+        refreshAccessibilityUi(
+            active = BmwTouchAccessibilityService.isActive.value,
+            canPerformGestures = BmwTouchAccessibilityService.canPerformGestures.value,
+        )
         refreshDockSlotsUi()
         updateMirrorGeometryPreview()
         app.orchestrator.setActivityForeground(true)
@@ -203,6 +221,15 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         app.orchestrator.setActivityForeground(false)
         super.onPause()
+    }
+
+    private fun setupLogAutoFollow() {
+        binding.logScrollView.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            val child = binding.logScrollView.getChildAt(0) ?: return@setOnScrollChangeListener
+            val maxScrollY = (child.bottom + binding.logScrollView.paddingBottom - binding.logScrollView.height)
+                .coerceAtLeast(0)
+            autoFollowLog = (maxScrollY - scrollY) <= LOG_FOLLOW_BOTTOM_SLOP_PX
+        }
     }
 
     private fun setupStepViews() {
@@ -363,6 +390,7 @@ class MainActivity : AppCompatActivity() {
         }
         binding.switchMutePhoneAudio.setOnCheckedChangeListener { _, checked ->
             app.prefs.mutePhoneSpeakerDuringAudio = checked
+            app.orchestrator.notifyMutePhoneSpeakerChanged(checked)
         }
 
         // 8. Auto-connect on app open switch
@@ -387,6 +415,9 @@ class MainActivity : AppCompatActivity() {
         val vis = if (audioEnabled) View.VISIBLE else View.GONE
         binding.switchMutePhoneAudio.visibility = vis
         binding.txtAudioHint.visibility = vis
+        if (!audioEnabled) {
+            binding.txtAudioWarning.visibility = View.GONE
+        }
     }
 
     private fun updateMirrorControlsVisibility(sourceMode: ProbePrefs.VideoSourceMode) {
@@ -574,19 +605,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshAccessibilityUi(active: Boolean) {
-        if (active) {
-            binding.layoutAccessibilityBox.setBackgroundColor(ContextCompat.getColor(this, R.color.status_success_bg))
-            binding.txtAccessibilityStatus.setTextColor(ContextCompat.getColor(this, R.color.status_success))
-            binding.txtAccessibilityStatus.text = "✓ BMW dodir i iDrive su aktivni (Pristupačnost uključena)"
-            binding.txtAccessibilityTip.visibility = View.GONE
-            binding.layoutAccessibilityButtons.visibility = View.GONE
-        } else {
-            binding.layoutAccessibilityBox.setBackgroundColor(ContextCompat.getColor(this, R.color.status_warning_bg))
-            binding.txtAccessibilityStatus.setTextColor(ContextCompat.getColor(this, R.color.status_warning))
-            binding.txtAccessibilityStatus.text = "⚠ BMW dodir isključen — uključi Pristupačnost za upravljanje Google Kartama s BMW ekrana"
-            binding.txtAccessibilityTip.visibility = View.VISIBLE
-            binding.layoutAccessibilityButtons.visibility = View.VISIBLE
+    private fun refreshAccessibilityUi(active: Boolean, canPerformGestures: Boolean) {
+        when {
+            active && canPerformGestures -> {
+                binding.layoutAccessibilityBox.setBackgroundColor(ContextCompat.getColor(this, R.color.status_success_bg))
+                binding.txtAccessibilityStatus.setTextColor(ContextCompat.getColor(this, R.color.status_success))
+                binding.txtAccessibilityStatus.text = "✓ BMW dodir i geste su AKTIVNI (Pristupačnost uključena)"
+                binding.txtAccessibilityTip.visibility = View.GONE
+                binding.layoutAccessibilityButtons.visibility = View.GONE
+            }
+
+            active && !canPerformGestures -> {
+                binding.layoutAccessibilityBox.setBackgroundColor(ContextCompat.getColor(this, R.color.status_warning_bg))
+                binding.txtAccessibilityStatus.setTextColor(ContextCompat.getColor(this, R.color.status_warning))
+                binding.txtAccessibilityStatus.text =
+                    "⚠ Pristupačnost je uključena, ali Android nije učitao geste dodira! Isključi i ponovno uključi prekidač BMW CarPlay dodir."
+                binding.txtAccessibilityTip.visibility = View.VISIBLE
+                binding.layoutAccessibilityButtons.visibility = View.VISIBLE
+            }
+
+            else -> {
+                binding.layoutAccessibilityBox.setBackgroundColor(ContextCompat.getColor(this, R.color.status_warning_bg))
+                binding.txtAccessibilityStatus.setTextColor(ContextCompat.getColor(this, R.color.status_warning))
+                binding.txtAccessibilityStatus.text =
+                    "⚠ BMW dodir isključen — uključi Pristupačnost za upravljanje Google Kartama s BMW ekrana"
+                binding.txtAccessibilityTip.visibility = View.VISIBLE
+                binding.layoutAccessibilityButtons.visibility = View.VISIBLE
+            }
         }
     }
 
@@ -711,6 +756,11 @@ class MainActivity : AppCompatActivity() {
             applyKeepScreenOn(checked)
         }
 
+        binding.switchReplyAudioChangeModes.isChecked = app.prefs.replyToAudioChangeModes
+        binding.switchReplyAudioChangeModes.setOnCheckedChangeListener { _, checked ->
+            app.prefs.replyToAudioChangeModes = checked
+        }
+
         binding.btnManualWifiTest.setOnClickListener {
             showManualWifiDialog()
         }
@@ -824,22 +874,43 @@ class MainActivity : AppCompatActivity() {
                     app.orchestrator.state.collect { renderState(it) }
                 }
                 launch {
-                    BmwTouchAccessibilityService.isActive.collect { active ->
-                        refreshAccessibilityUi(active)
+                    combine(
+                        BmwTouchAccessibilityService.isActive,
+                        BmwTouchAccessibilityService.canPerformGestures,
+                        ::Pair,
+                    ).collect { (active, canPerformGestures) ->
+                        refreshAccessibilityUi(active, canPerformGestures)
                     }
                 }
                 launch {
                     app.logger.logLines.collect { lines ->
                         val fileName = app.logger.getCurrentSessionFile()?.name.orEmpty()
-                        binding.txtSessionFile.text = fileName
+                        if (binding.txtSessionFile.text?.toString() != fileName) {
+                            binding.txtSessionFile.text = fileName
+                        }
                         if (lines.isEmpty()) {
                             binding.txtLiveLog.setText(R.string.log_empty_placeholder)
+                            autoFollowLog = true
                         } else {
-                            binding.txtLiveLog.text = lines.joinToString("\n")
-                            binding.logScrollView.post {
-                                binding.logScrollView.fullScroll(ScrollView.FOCUS_DOWN)
+                            val visible = if (lines.size > MAX_UI_LOG_LINES) {
+                                lines.subList(lines.size - MAX_UI_LOG_LINES, lines.size)
+                            } else {
+                                lines
+                            }
+                            binding.txtLiveLog.text = visible.joinToString("\n")
+                            if (autoFollowLog) {
+                                binding.logScrollView.post {
+                                    val child = binding.logScrollView.getChildAt(0) ?: return@post
+                                    val maxScrollY = (
+                                        child.bottom +
+                                            binding.logScrollView.paddingBottom -
+                                            binding.logScrollView.height
+                                        ).coerceAtLeast(0)
+                                    binding.logScrollView.scrollTo(0, maxScrollY)
+                                }
                             }
                         }
+                        delay(LOG_UI_THROTTLE_MS)
                     }
                 }
             }
@@ -908,6 +979,14 @@ class MainActivity : AppCompatActivity() {
             binding.txtPhase2Verdict.text = state.phase2VerdictHr
         } else {
             binding.txtPhase2Verdict.visibility = View.GONE
+        }
+
+        val audioWarn = state.audioWarningHr
+        if (app.prefs.carPlayAudioEnabled && !audioWarn.isNullOrBlank()) {
+            binding.txtAudioWarning.visibility = View.VISIBLE
+            binding.txtAudioWarning.text = "⚠ $audioWarn"
+        } else {
+            binding.txtAudioWarning.visibility = View.GONE
         }
     }
 

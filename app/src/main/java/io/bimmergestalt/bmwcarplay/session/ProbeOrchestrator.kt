@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.media.projection.MediaProjection
+import android.speech.tts.TextToSpeech
 import io.bimmergestalt.bmwcarplay.airplay.AirPlayInfoClient
 import io.bimmergestalt.bmwcarplay.airplay.AirPlayMdnsBrowser
 import io.bimmergestalt.bmwcarplay.airplay.CarPlayCtrlServer
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -115,6 +117,11 @@ class ProbeOrchestrator(
         carPlayRtspSession.updateMirrorConfig(prefs.readMirrorDisplayConfig())
     }
 
+    /** Live-toggles phone speaker muting during an active CarPlay audio session. */
+    fun notifyMutePhoneSpeakerChanged(enabled: Boolean) {
+        carPlayRtspSession.setMutePhoneSpeaker(enabled)
+    }
+
     /**
      * Called by [io.bimmergestalt.bmwcarplay.ui.MainActivity] from `onResume` / `onPause`.
      * Immediately triggers deferred foreground `WifiNetworkSpecifier` if 0x5703 arrived
@@ -185,9 +192,10 @@ class ProbeOrchestrator(
             "BT MAC mobitela=$phoneMac | Ciljani auto=${target?.let { "${it.name} (${it.address})" } ?: "Automatski BMW*"} | " +
                 "Izvor=${videoSource.labelHr} | Raspored=${mirrorCfg.layoutMode.name} | Dock=${mirrorCfg.dockSide.name} | " +
                 "Rezanje=${mirrorCfg.cropTopPx}/${mirrorCfg.cropBottomPx}px | MediaProjection=${screenCaptureManager.hasActiveProjection()} | " +
-                "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}) | " +
+                "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}, expModesReply=${prefs.replyToAudioChangeModes}) | " +
                 "Auto-spajanje=${prefs.autoConnectOnOpen} | RFCOMM=${rfcommMode.labelHr} | MFi=${mfiMode.labelHr}",
         )
+        logCroatianTtsAvailabilityOnce()
 
         _state.value = ProbeSessionState(
             isRunning = true,
@@ -357,6 +365,7 @@ class ProbeOrchestrator(
                 statusHeadlineHr = "Zaustavljeno",
                 waitingForForegroundWifi = false,
                 mediaProjectionActive = screenCaptureManager.hasActiveProjection(),
+                audioWarningHr = null,
                 steps = stoppedSteps,
             )
         }
@@ -548,7 +557,22 @@ class ProbeOrchestrator(
                 }
 
                 if (sameAlreadyActive) {
-                    logger.log("WIFI", "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" — Wi-Fi spajanje za iste podatke je već aktivno")
+                    val carNet = activeCarNetInfo.get()
+                    if (carNet != null && !airPlayInfoSucceeded.get()) {
+                        logger.log(
+                            "WIFI",
+                            "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" nakon prekida sesije — BMW Wi-Fi je već aktivan, odmah pokrećem ponovno AirPlay /info spajanje!",
+                        )
+                        ensureAirPlayProbeRunning(gen)
+                    } else if (carNet == null) {
+                        logger.log(
+                            "WIFI",
+                            "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" bez aktivne Wi-Fi mreže — pokrećem ponovno spajanje!",
+                        )
+                        beginWifiStage(gen, wifiCfg, forceImmediate = false)
+                    } else {
+                        logger.log("WIFI", "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" — Wi-Fi i CarPlay sesija su već aktivni")
+                    }
                 } else {
                     beginWifiStage(gen, wifiCfg, forceImmediate = false)
                 }
@@ -820,6 +844,10 @@ class ProbeOrchestrator(
                         if (sessionGen.get() != gen) return@runSession
                         activeAudioLabel = audioHr
                     },
+                    onAudioWarningChanged = { warningHr ->
+                        if (sessionGen.get() != gen) return@runSession
+                        _state.update { it.copy(audioWarningHr = warningHr) }
+                    },
                     onVideoStarted = { display ->
                         if (sessionGen.get() != gen) return@runSession
                         activeDisplayLabel = "${display.width}×${display.height} @ ${display.maxFps}fps ($modePrefix)"
@@ -849,16 +877,24 @@ class ProbeOrchestrator(
                     },
                     onFailure = { reasonHr ->
                         if (sessionGen.get() != gen) return@runSession
+                        airPlayInfoSucceeded.set(false)
+                        logger.log("AIRPLAY-INFO", "Resetiram airPlayInfoSucceeded=false nakon greške sesije — spreman za automatsko ponovno spajanje BMW-a")
                         _state.update {
-                            it.copy(statusHeadlineHr = "CarPlay video greška: $reasonHr")
-                                .updateStep(STEP_CARPLAY_VIDEO, StepStatus.ERROR, reasonHr)
+                            it.copy(
+                                statusHeadlineHr = "CarPlay video greška: $reasonHr",
+                                audioWarningHr = null,
+                            ).updateStep(STEP_CARPLAY_VIDEO, StepStatus.ERROR, reasonHr)
                         }
                     },
                     onEnded = { reasonHr ->
                         if (sessionGen.get() != gen) return@runSession
+                        airPlayInfoSucceeded.set(false)
+                        logger.log("AIRPLAY-INFO", "Resetiram airPlayInfoSucceeded=false nakon prekida sesije — spreman za automatsko ponovno spajanje BMW-a")
                         _state.update {
-                            it.copy(statusHeadlineHr = "CarPlay video završen: $reasonHr")
-                                .updateStep(STEP_CARPLAY_VIDEO, StepStatus.ERROR, reasonHr)
+                            it.copy(
+                                statusHeadlineHr = "CarPlay video završen: $reasonHr",
+                                audioWarningHr = null,
+                            ).updateStep(STEP_CARPLAY_VIDEO, StepStatus.ERROR, reasonHr)
                         }
                     },
                 )
@@ -917,5 +953,59 @@ class ProbeOrchestrator(
         return io.bimmergestalt.bmwcarplay.airplay.AirPlayFeatures
             .analyze("0x${featuresVal.toLong().toULong().toString(16)}")
             ?.phase2VerdictHr()
+    }
+
+    /**
+     * Zero-permission read-only diagnostic check for v0.6.1 planning: verifies whether Google TTS
+     * and Croatian (`hr-HR`) offline voice are present on this phone, then immediately releases TTS.
+     */
+    private fun logCroatianTtsAvailabilityOnce() {
+        runCatching {
+            val ref = AtomicReference<TextToSpeech?>(null)
+            val earlyStatus = AtomicReference<Int?>(null)
+            fun inspectAndShutdown(engine: TextToSpeech, status: Int) {
+                try {
+                    if (status == TextToSpeech.SUCCESS) {
+                        val hrLocale = Locale.forLanguageTag("hr-HR")
+                        val avail = engine.isLanguageAvailable(hrLocale)
+                        val availLabel = when (avail) {
+                            TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE -> "DOSTUPAN (varijanta)"
+                            TextToSpeech.LANG_COUNTRY_AVAILABLE -> "DOSTUPAN (hr-HR)"
+                            TextToSpeech.LANG_AVAILABLE -> "DOSTUPAN (hr)"
+                            TextToSpeech.LANG_MISSING_DATA -> "NEDOSTAJU PODACI (preuzmi glas)"
+                            TextToSpeech.LANG_NOT_SUPPORTED -> "NIJE PODRŽAN"
+                            else -> "code=$avail"
+                        }
+                        logger.log(
+                            "TTS-PROVJERA",
+                            "Google TTS (com.google.android.tts): hr-HR=$availLabel | zadaniEngine=${engine.defaultEngine}",
+                        )
+                    } else {
+                        logger.log("TTS-PROVJERA", "Google TTS inicijalizacija: status=$status")
+                    }
+                } finally {
+                    runCatching { engine.shutdown() }
+                }
+            }
+
+            val tts = TextToSpeech(
+                context.applicationContext,
+                { status ->
+                    val engine = ref.getAndSet(null)
+                    if (engine != null) {
+                        inspectAndShutdown(engine, status)
+                    } else {
+                        earlyStatus.set(status)
+                    }
+                },
+                "com.google.android.tts",
+            )
+            ref.set(tts)
+            earlyStatus.getAndSet(null)?.let { status ->
+                ref.getAndSet(null)?.let { engine -> inspectAndShutdown(engine, status) }
+            }
+        }.onFailure { e ->
+            logger.log("TTS-PROVJERA", "TTS provjera preskočena: ${e.message}")
+        }
     }
 }
