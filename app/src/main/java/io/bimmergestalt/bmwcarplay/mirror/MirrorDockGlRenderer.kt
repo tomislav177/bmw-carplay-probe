@@ -17,6 +17,7 @@ import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
@@ -32,7 +33,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Hardware-accelerated OpenGL ES 2.0 / EGL14 compositor for Phase 4A Screen Mirroring + OEM CarPlay Dock.
+ * Hardware-accelerated OpenGL ES 2.0 / EGL14 compositor for Phase 4A/4B Screen Mirroring + OEM CarPlay Dock.
  *
  * Composites on GPU with zero CPU pixel copy (<2 ms on Galaxy S25):
  * 1. Mirrored phone screen (`GL_TEXTURE_EXTERNAL_OES` via `SurfaceTexture` fed by [ScreenCaptureManager]),
@@ -54,6 +55,8 @@ class MirrorDockGlRenderer(
     companion object {
         private const val KEEPALIVE_REDRAW_MS = 100L
         private const val DOCK_CLOCK_REFRESH_MS = 10_000L
+        // Pace 120 Hz Galaxy S25 screen capture cleanly to BMW's 60 fps H.264 decoder ceiling
+        private const val MIN_SWAP_INTERVAL_NS = 15_500_000L
 
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;
@@ -150,7 +153,9 @@ class MirrorDockGlRenderer(
     private var captureSurface: Surface? = null
     private val stMatrix = IDENTITY_MATRIX.copyOf()
     private var lastRenderUptimeMs = 0L
+    private var lastSwapNanos = 0L
     private var lastDockClockRefreshMs = 0L
+    private val logNextStMatrix = AtomicBoolean(true)
 
     private val videoPosBuffer: FloatBuffer = createFloatBuffer(FloatArray(8))
     private val videoUvBuffer: FloatBuffer = createFloatBuffer(FloatArray(8))
@@ -307,19 +312,9 @@ class MirrorDockGlRenderer(
     private fun attachScreenCapture() {
         val surface = captureSurface ?: return
         val attached = screenCaptureManager.attachOutputSurface(
-            surface = surface,
-            onMetricsChanged = { metrics ->
-                phoneMetricsRef.set(metrics)
-                recomputeLayout()
-                glHandler?.post {
-                    if (running.get()) {
-                        runCatching {
-                            captureSurfaceTexture?.setDefaultBufferSize(metrics.captureWidth, metrics.captureHeight)
-                        }
-                        geometryDirty.set(true)
-                        renderFrameOnGlThread()
-                    }
-                }
+            initialSurface = surface,
+            onPrepareSurfaceForResize = { metrics ->
+                prepareCaptureSurfaceForMetrics(metrics)
             },
             onProjectionStopped = {
                 hasMirrorFrame.set(false)
@@ -337,6 +332,57 @@ class MirrorDockGlRenderer(
                 hintHr = "CarPlay Dock radi i spreman je čim krene zrcaljenje",
             )
         }
+    }
+
+    /**
+     * Synchronously updates `SurfaceTexture.setDefaultBufferSize(...)`, recreates the producer
+     * `Surface(st)`, and recomputes zero-distortion layout geometry BEFORE `VirtualDisplay.resize()`
+     * so Android 14–17 SurfaceFlinger never keeps a stale portrait/landscape projection matrix.
+     */
+    private fun prepareCaptureSurfaceForMetrics(metrics: ScreenCaptureManager.PhoneDisplayMetrics): Surface? {
+        if (!running.get()) return null
+        val thread = glThread
+        val handler = glHandler
+        if (thread == null || handler == null) return null
+
+        if (Looper.myLooper() == thread.looper) {
+            return prepareCaptureSurfaceOnGlThread(metrics)
+        }
+
+        val resultRef = AtomicReference<Surface?>(null)
+        val latch = CountDownLatch(1)
+        val posted = handler.post {
+            try {
+                resultRef.set(prepareCaptureSurfaceOnGlThread(metrics))
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (posted) {
+            runCatching { latch.await(500L, TimeUnit.MILLISECONDS) }
+        }
+        return resultRef.get()
+    }
+
+    private fun prepareCaptureSurfaceOnGlThread(metrics: ScreenCaptureManager.PhoneDisplayMetrics): Surface? {
+        if (!running.get()) return null
+        phoneMetricsRef.set(metrics)
+        recomputeLayout()
+
+        val st = captureSurfaceTexture ?: return null
+        val oldSurface = captureSurface
+        captureSurface = null
+        runCatching { oldSurface?.release() }
+
+        runCatching {
+            st.setDefaultBufferSize(metrics.captureWidth, metrics.captureHeight)
+        }
+        val freshSurface = Surface(st)
+        captureSurface = freshSurface
+        frameAvailable.set(false)
+        geometryDirty.set(true)
+        logNextStMatrix.set(true)
+        return freshSurface
     }
 
     private fun recomputeLayout() {
@@ -466,14 +512,34 @@ class MirrorDockGlRenderer(
         if (!running.get() || eglDisplay == EGL14.EGL_NO_DISPLAY || eglSurface == EGL14.EGL_NO_SURFACE) return
 
         val st = captureSurfaceTexture
+        var consumedNewFrame = false
         if (frameAvailable.getAndSet(false) && st != null) {
             runCatching {
                 st.updateTexImage()
                 st.getTransformMatrix(stMatrix)
+                consumedNewFrame = true
             }
         }
 
+        val nowNs = System.nanoTime()
+        val urgent = dockDirty.get() || statusDirty.get() || geometryDirty.get()
+        if (!urgent && lastSwapNanos != 0L && (nowNs - lastSwapNanos) < MIN_SWAP_INTERVAL_NS) {
+            // 120 Hz Galaxy S25 frame drained cleanly; wait for next 60 fps slot to swap to H.264 encoder
+            return
+        }
+
         val layout = layoutRef.get()
+        if (consumedNewFrame && logNextStMatrix.getAndSet(false)) {
+            logger.log(
+                "MIRROR-GL",
+                "Aktivni okvir: mobitel=${layout.phoneWidth}×${layout.phoneHeight} → " +
+                    "BMW karta=${layout.videoDrawRect.width}×${layout.videoDrawRect.height} (${layout.videoScreenPercent}%) | " +
+                    "stMatrix=[${"%.2f".format(stMatrix[0])},${"%.2f".format(stMatrix[1])}," +
+                    "${"%.2f".format(stMatrix[4])},${"%.2f".format(stMatrix[5])}," +
+                    "${"%.2f".format(stMatrix[12])},${"%.2f".format(stMatrix[13])}]",
+            )
+        }
+
         if (geometryDirty.getAndSet(false)) {
             updateGeometryBuffers(layout)
         }
@@ -520,8 +586,9 @@ class MirrorDockGlRenderer(
             texMatrix = IDENTITY_MATRIX,
         )
 
-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, System.nanoTime())
+        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, nowNs)
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        lastSwapNanos = nowNs
         lastRenderUptimeMs = SystemClock.uptimeMillis()
         renderedFrames.incrementAndGet()
     }
@@ -599,7 +666,7 @@ class MirrorDockGlRenderer(
                 textAlign = Paint.Align.CENTER
             }
 
-            canvas.drawText("BMW CarPlay Probe · Faza 4A (Zrcaljenje + CarPlay Dock)", cx, h * 0.25f, badgePaint)
+            canvas.drawText("BMW CarPlay Probe · Faza 4B (Zrcaljenje + CarPlay Dock + Zvuk)", cx, h * 0.25f, badgePaint)
             canvas.drawText(statusTitleRef.get(), cx, h * 0.46f, titlePaint)
             canvas.drawText(statusDetailRef.get(), cx, h * 0.60f, detailPaint)
             canvas.drawText(statusHintRef.get(), cx, h * 0.76f, hintPaint)

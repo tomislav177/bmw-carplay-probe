@@ -357,13 +357,36 @@
                                         android:textSize="12sp" />
                                 </LinearLayout>
                             </LinearLayout>
+
+                            <!-- Phase 4B CarPlay Wi-Fi App Audio -->
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switchCarPlayAudio"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp"
+                                android:text="@string/switch_carplay_audio" />
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switchMutePhoneAudio"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/switch_mute_phone_audio" />
+
+                            <TextView
+                                android:id="@+id/txtAudioHint"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="4dp"
+                                android:text="@string/audio_capture_hint"
+                                android:textColor="@color/status_waiting"
+                                android:textSize="11sp" />
                         </LinearLayout>
 
                         <com.google.android.material.materialswitch.MaterialSwitch
                             android:id="@+id/switchAutoConnect"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
+                            android:layout_marginTop="6dp"
                             android:text="@string/switch_auto_connect" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>

@@ -15,12 +15,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Manages the Android 12–17 [MediaProjection] + [VirtualDisplay] screen capture pipeline.
  *
- * Strictly complies with Android 14–17 (API 34+) requirements:
- * 1. Registers [MediaProjection.Callback] BEFORE creating any [VirtualDisplay].
- * 2. Creates at most ONE [VirtualDisplay] per projection token and swaps/resizes it via
- *    `virtualDisplay.setSurface(...)` and `virtualDisplay.resize(...)` on live portrait↔landscape
- *    rotation — never recreating a second VirtualDisplay on the same token.
- * 3. Cleans up all listeners, VirtualDisplay, and MediaProjection cleanly on stop.
+ * Strictly complies with Android 14–17 (API 34+) requirements and prevents the Samsung /
+ * SurfaceFlinger `VirtualDisplay.resize()` stale-projection bug:
+ * 1. Registers [MediaProjection.Callback] (including `onCapturedContentResize` on API 34+) BEFORE
+ *    creating any [VirtualDisplay].
+ * 2. Creates at most ONE [VirtualDisplay] per projection token.
+ * 3. On live portrait↔landscape rotation, executes an atomic SurfaceFlinger-safe rebind sequence:
+ *    `vd.surface = null` → GL thread updates `SurfaceTexture.setDefaultBufferSize(newW, newH)` and
+ *    creates a fresh `Surface(st)` → `vd.resize(newW, newH, dpi)` → `vd.surface = freshSurface`
+ *    plus a 350 ms post-animation settle check, guaranteeing SurfaceFlinger recalculates its
+ *    `DisplayDevice` projection cleanly with zero clipped/off-screen frames.
+ * 4. Exposes [getActiveProjection] so Phase 4B `AudioPlaybackCapture` shares the exact same token.
  */
 class ScreenCaptureManager(
     private val context: Context,
@@ -32,17 +37,24 @@ class ScreenCaptureManager(
         val captureWidth: Int,
         val captureHeight: Int,
         val densityDpi: Int,
-    )
+        val rotation: Int = Surface.ROTATION_0,
+    ) {
+        val isLandscape: Boolean get() = realWidth >= realHeight
+    }
 
     companion object {
         private const val MAX_CAPTURE_LONG_EDGE = 2560
         private const val VIRTUAL_DISPLAY_NAME = "BMWCarPlayMirror"
+        private const val ROTATION_DEBOUNCE_MS = 100L
+        private const val ROTATION_SETTLE_CHECK_MS = 350L
 
         fun readPhoneDisplayMetrics(context: Context): PhoneDisplayMetrics {
+            val dm = context.getSystemService(DisplayManager::class.java)
             val wm = context.getSystemService(WindowManager::class.java)
-            val bounds = wm?.maximumWindowMetrics?.bounds
-            val realW = (bounds?.width() ?: context.resources.displayMetrics.widthPixels).coerceAtLeast(320)
-            val realH = (bounds?.height() ?: context.resources.displayMetrics.heightPixels).coerceAtLeast(320)
+            val defaultDisplay = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val rotation = defaultDisplay?.rotation ?: Surface.ROTATION_0
+
+            val (realW, realH) = resolveAuthoritativeSize(defaultDisplay, rotation, wm, context)
             val dpi = context.resources.configuration.densityDpi.coerceIn(120, 640)
 
             val longEdge = maxOf(realW, realH)
@@ -54,12 +66,36 @@ class ScreenCaptureManager(
             val capW = ((realW * scale).toInt() / 2) * 2
             val capH = ((realH * scale).toInt() / 2) * 2
             return PhoneDisplayMetrics(
-                realWidth = realW,
-                realHeight = realH,
+                realWidth = realW.coerceAtLeast(320),
+                realHeight = realH.coerceAtLeast(320),
                 captureWidth = capW.coerceAtLeast(320),
                 captureHeight = capH.coerceAtLeast(320),
                 densityDpi = dpi,
+                rotation = rotation,
             )
+        }
+
+        private fun resolveAuthoritativeSize(
+            display: Display?,
+            rotation: Int,
+            wm: WindowManager?,
+            context: Context,
+        ): Pair<Int, Int> {
+            val mode = runCatching { display?.mode }.getOrNull()
+            if (mode != null && mode.physicalWidth >= 320 && mode.physicalHeight >= 320) {
+                val physW = mode.physicalWidth
+                val physH = mode.physicalHeight
+                val isRotated90 = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
+                return if (isRotated90) {
+                    physH to physW
+                } else {
+                    physW to physH
+                }
+            }
+            val bounds = wm?.maximumWindowMetrics?.bounds
+            val fallbackW = (bounds?.width() ?: context.resources.displayMetrics.widthPixels).coerceAtLeast(320)
+            val fallbackH = (bounds?.height() ?: context.resources.displayMetrics.heightPixels).coerceAtLeast(320)
+            return fallbackW to fallbackH
         }
     }
 
@@ -74,20 +110,41 @@ class ScreenCaptureManager(
     private var currentMetrics: PhoneDisplayMetrics = readPhoneDisplayMetrics(context)
 
     @Volatile
-    private var onMetricsChangedCallback: ((PhoneDisplayMetrics) -> Unit)? = null
+    private var onPrepareSurfaceForResizeCallback: ((PhoneDisplayMetrics) -> Surface?)? = null
 
     @Volatile
     private var onProjectionStoppedCallback: (() -> Unit)? = null
 
+    private var pendingRebindRunnable: Runnable? = null
+    private var pendingSettleRunnable: Runnable? = null
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             logger.log("MIRROR", "Android je zaustavio MediaProjection prijenos zaslona")
+            cancelPendingRebinds()
             synchronized(lock) {
                 releaseVirtualDisplayLocked()
                 mediaProjection = null
             }
             unregisterDisplayListener()
             onProjectionStoppedCallback?.invoke()
+        }
+
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            if (width < 240 || height < 240) return
+            val expected = synchronized(lock) { currentMetrics }
+            val contentLandscape = width >= height
+            if (contentLandscape != expected.isLandscape ||
+                kotlin.math.abs(width - expected.captureWidth) > 16 ||
+                kotlin.math.abs(height - expected.captureHeight) > 16
+            ) {
+                logger.log(
+                    "MIRROR",
+                    "MediaProjection onCapturedContentResize=${width}×${height} " +
+                        "(trenutni VirtualDisplay=${expected.captureWidth}×${expected.captureHeight}) → usklađujem",
+                )
+                scheduleRotationRebind(forceRebind = true, reason = "onCapturedContentResize ${width}×${height}")
+            }
         }
     }
 
@@ -110,11 +167,13 @@ class ScreenCaptureManager(
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != Display.DEFAULT_DISPLAY) return
-            checkAndApplyRotationResize()
+            scheduleRotationRebind(forceRebind = false, reason = "onDisplayChanged")
         }
     }
 
     fun hasActiveProjection(): Boolean = synchronized(lock) { mediaProjection != null }
+
+    fun getActiveProjection(): MediaProjection? = synchronized(lock) { mediaProjection }
 
     fun getCurrentMetrics(): PhoneDisplayMetrics = synchronized(lock) { currentMetrics }
 
@@ -123,6 +182,7 @@ class ScreenCaptureManager(
      * after promoting to `FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`).
      */
     fun attachProjection(projection: MediaProjection) {
+        cancelPendingRebinds()
         synchronized(lock) {
             stopAndReleaseLocked(stopProjection = true)
             mediaProjection = projection
@@ -135,34 +195,41 @@ class ScreenCaptureManager(
         }
         logger.log(
             "MIRROR",
-            "✓ MediaProjection aktivan (zaslon mobitela ${currentMetrics.realWidth}×${currentMetrics.realHeight}, dpi=${currentMetrics.densityDpi})",
+            "✓ MediaProjection aktivan (zaslon mobitela ${currentMetrics.realWidth}×${currentMetrics.realHeight}, " +
+                "rot=${currentMetrics.rotation}, dpi=${currentMetrics.densityDpi})",
         )
     }
 
     /**
      * Connects the active [MediaProjection] to [MirrorDockGlRenderer]'s `SurfaceTexture` output [Surface].
-     * Returns `true` if screen capture is live, or `false` if no MediaProjection permission was granted.
+     *
+     * [onPrepareSurfaceForResize] is invoked synchronously BEFORE `virtualDisplay.resize(...)` on
+     * every rotation so the GL thread updates `SurfaceTexture.setDefaultBufferSize(...)` and returns
+     * a freshly allocated `Surface` before SurfaceFlinger recalculates its projection.
      */
     fun attachOutputSurface(
-        surface: Surface,
-        onMetricsChanged: (PhoneDisplayMetrics) -> Unit,
+        initialSurface: Surface,
+        onPrepareSurfaceForResize: (PhoneDisplayMetrics) -> Surface?,
         onProjectionStopped: () -> Unit,
     ): Boolean {
-        onMetricsChangedCallback = onMetricsChanged
+        onPrepareSurfaceForResizeCallback = onPrepareSurfaceForResize
         onProjectionStoppedCallback = onProjectionStopped
 
-        val metrics: PhoneDisplayMetrics
+        val metrics = readPhoneDisplayMetrics(context)
+        // Ensure GL SurfaceTexture buffer size matches authoritative current rotation BEFORE creating/resizing VD
+        val preparedSurface = onPrepareSurfaceForResize(metrics) ?: initialSurface
+
         val ok = synchronized(lock) {
             val proj = mediaProjection ?: return false
-            metrics = readPhoneDisplayMetrics(context)
             currentMetrics = metrics
-            currentSurface = surface
+            currentSurface = preparedSurface
 
             val existingVd = virtualDisplay
             if (existingVd != null) {
                 runCatching {
+                    existingVd.surface = null
                     existingVd.resize(metrics.captureWidth, metrics.captureHeight, metrics.densityDpi)
-                    existingVd.surface = surface
+                    existingVd.surface = preparedSurface
                     true
                 }.onFailure { e ->
                     logger.log("MIRROR", "✗ Ponovno povezivanje VirtualDisplay-a nije uspjelo: ${e.message}")
@@ -175,7 +242,7 @@ class ScreenCaptureManager(
                         metrics.captureHeight,
                         metrics.densityDpi,
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                        surface,
+                        preparedSurface,
                         virtualDisplayCallback,
                         mainHandler,
                     )
@@ -188,10 +255,9 @@ class ScreenCaptureManager(
 
         if (ok) {
             registerDisplayListener()
-            onMetricsChanged(metrics)
             logger.log(
                 "MIRROR",
-                "✓ VirtualDisplay zrcaljenja pokrenut (${metrics.captureWidth}×${metrics.captureHeight} @ ${metrics.densityDpi} dpi)",
+                "✓ VirtualDisplay zrcaljenja pokrenut (${metrics.captureWidth}×${metrics.captureHeight} @ ${metrics.densityDpi} dpi, rot=${metrics.rotation})",
             )
         }
         return ok
@@ -199,7 +265,8 @@ class ScreenCaptureManager(
 
     /** Detaches the GL output surface without tearing down the FGS MediaProjection token. */
     fun detachOutputSurface() {
-        onMetricsChangedCallback = null
+        cancelPendingRebinds()
+        onPrepareSurfaceForResizeCallback = null
         onProjectionStoppedCallback = null
         synchronized(lock) {
             currentSurface = null
@@ -209,7 +276,8 @@ class ScreenCaptureManager(
 
     /** Completely stops VirtualDisplay, display listener, and MediaProjection (called on session stop). */
     fun stopAndReleaseAll() {
-        onMetricsChangedCallback = null
+        cancelPendingRebinds()
+        onPrepareSurfaceForResizeCallback = null
         onProjectionStoppedCallback = null
         unregisterDisplayListener()
         synchronized(lock) {
@@ -217,31 +285,87 @@ class ScreenCaptureManager(
         }
     }
 
-    private fun checkAndApplyRotationResize() {
+    private fun scheduleRotationRebind(forceRebind: Boolean, reason: String) {
+        mainHandler.post {
+            pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
+            val runnable = Runnable {
+                pendingRebindRunnable = null
+                performSurfaceRebindOnMain(forceRebind = forceRebind, reason = reason)
+            }
+            pendingRebindRunnable = runnable
+            mainHandler.postDelayed(runnable, ROTATION_DEBOUNCE_MS)
+        }
+    }
+
+    private fun performSurfaceRebindOnMain(forceRebind: Boolean, reason: String) {
         val updated = readPhoneDisplayMetrics(context)
-        val changed = synchronized(lock) {
-            if (updated.realWidth == currentMetrics.realWidth && updated.realHeight == currentMetrics.realHeight) {
-                false
-            } else {
-                currentMetrics = updated
-                val vd = virtualDisplay
-                if (vd != null) {
-                    runCatching {
-                        vd.resize(updated.captureWidth, updated.captureHeight, updated.densityDpi)
-                    }.onFailure { e ->
-                        logger.log("MIRROR", "Upozorenje pri promjeni orijentacije VirtualDisplay-a: ${e.message}")
-                    }
+        val vd: VirtualDisplay
+        val previous: PhoneDisplayMetrics
+        synchronized(lock) {
+            val activeVd = virtualDisplay ?: return
+            previous = currentMetrics
+            val changed = updated.realWidth != previous.realWidth ||
+                updated.realHeight != previous.realHeight ||
+                updated.rotation != previous.rotation
+            if (!changed && !forceRebind) return
+            vd = activeVd
+            currentMetrics = updated
+        }
+
+        // 1. Detach existing surface FIRST so SurfaceFlinger drops the stale DisplayDevice projection
+        runCatching { vd.surface = null }
+
+        // 2. Ask GL thread synchronously to resize SurfaceTexture default buffer & build a fresh Surface
+        val freshSurface = onPrepareSurfaceForResizeCallback?.invoke(updated)
+            ?: synchronized(lock) { currentSurface }
+
+        // 3. Resize VirtualDisplay and re-attach fresh Surface atomically (never holding lock across GL latch!)
+        synchronized(lock) {
+            if (virtualDisplay !== vd) return
+            currentSurface = freshSurface
+            runCatching {
+                vd.resize(updated.captureWidth, updated.captureHeight, updated.densityDpi)
+                if (freshSurface != null) {
+                    vd.surface = freshSurface
                 }
-                true
+            }.onFailure { e ->
+                logger.log("MIRROR", "Upozorenje pri rebindu VirtualDisplay-a: ${e.message}")
             }
         }
-        if (changed) {
-            logger.log(
-                "MIRROR",
-                "Promjena orijentacije zaslona → ${updated.realWidth}×${updated.realHeight} " +
-                    "(${if (updated.realWidth >= updated.realHeight) "Vodoravno / Landscape" else "Uspravno / Portrait"})",
-            )
-            onMetricsChangedCallback?.invoke(updated)
+
+        logger.log(
+            "MIRROR",
+            "✓ Promjena orijentacije [$reason] → ${updated.realWidth}×${updated.realHeight} " +
+                "(${if (updated.isLandscape) "Vodoravno / Landscape" else "Uspravno / Portrait"}, " +
+                "rot=${updated.rotation}, SurfaceFlinger rebind gotov)",
+        )
+
+        // 4. Schedule one post-animation settle verification in case One UI finished rotating right after debounce
+        pendingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+        val settle = Runnable {
+            pendingSettleRunnable = null
+            val settled = readPhoneDisplayMetrics(context)
+            val needsFollowUp = synchronized(lock) {
+                virtualDisplay != null && (
+                    settled.realWidth != currentMetrics.realWidth ||
+                        settled.realHeight != currentMetrics.realHeight ||
+                        settled.rotation != currentMetrics.rotation
+                    )
+            }
+            if (needsFollowUp) {
+                performSurfaceRebindOnMain(forceRebind = true, reason = "settle-check")
+            }
+        }
+        pendingSettleRunnable = settle
+        mainHandler.postDelayed(settle, ROTATION_SETTLE_CHECK_MS)
+    }
+
+    private fun cancelPendingRebinds() {
+        mainHandler.post {
+            pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingRebindRunnable = null
+            pendingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingSettleRunnable = null
         }
     }
 

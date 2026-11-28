@@ -55,6 +55,9 @@ class ProbePrefs(context: Context) {
         private const val PREFIX_CROP_BOTTOM = "mirror_crop_bottom_"
         private const val PREFIX_DOCK_APP = "mirror_dock_app_slot_"
         private const val KEY_DOCK_DEFAULTS_INIT = "mirror_dock_defaults_initialized_v1"
+        private const val KEY_CARPLAY_AUDIO_ENABLED = "carplay_audio_enabled_v1"
+        private const val KEY_MUTE_PHONE_SPEAKER = "carplay_audio_mute_phone_v1"
+        private const val KEY_SAVED_MEDIA_VOLUME = "carplay_audio_saved_media_vol_v1"
         private const val PREFIX_MFI_SERIAL_OK = "mfi_ok_len_"
 
         private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
@@ -148,6 +151,24 @@ class ProbePrefs(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_CONNECT_ON_OPEN, false)
         set(value) {
             prefs.edit().putBoolean(KEY_AUTO_CONNECT_ON_OPEN, value).apply()
+        }
+
+    var carPlayAudioEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CARPLAY_AUDIO_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_CARPLAY_AUDIO_ENABLED, value).apply()
+        }
+
+    var mutePhoneSpeakerDuringAudio: Boolean
+        get() = prefs.getBoolean(KEY_MUTE_PHONE_SPEAKER, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_MUTE_PHONE_SPEAKER, value).apply()
+        }
+
+    var savedMediaVolumeBeforeMute: Int
+        get() = prefs.getInt(KEY_SAVED_MEDIA_VOLUME, -1)
+        set(value) {
+            prefs.edit().putInt(KEY_SAVED_MEDIA_VOLUME, value).apply()
         }
 
     var mirrorLayoutMode: MirrorLayoutMode

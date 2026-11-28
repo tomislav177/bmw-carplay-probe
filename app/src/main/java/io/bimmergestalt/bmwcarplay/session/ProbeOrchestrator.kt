@@ -170,7 +170,7 @@ class ProbeOrchestrator(
         infoClient.clearCandidates()
 
         logger.fullHexEnabled = prefs.fullHexEnabled
-        logger.startNewSession("BMW CarPlay Probe v${io.bimmergestalt.bmwcarplay.BuildConfig.VERSION_NAME} — Faza 4A (gen=$gen)")
+        logger.startNewSession("BMW CarPlay Probe v${io.bimmergestalt.bmwcarplay.BuildConfig.VERSION_NAME} — Faza 4B (gen=$gen)")
 
         val phoneMac = prefs.phoneBluetoothMac
         val target = prefs.targetDevice
@@ -185,6 +185,7 @@ class ProbeOrchestrator(
             "BT MAC mobitela=$phoneMac | Ciljani auto=${target?.let { "${it.name} (${it.address})" } ?: "Automatski BMW*"} | " +
                 "Izvor=${videoSource.labelHr} | Raspored=${mirrorCfg.layoutMode.name} | Dock=${mirrorCfg.dockSide.name} | " +
                 "Rezanje=${mirrorCfg.cropTopPx}/${mirrorCfg.cropBottomPx}px | MediaProjection=${screenCaptureManager.hasActiveProjection()} | " +
+                "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}) | " +
                 "Auto-spajanje=${prefs.autoConnectOnOpen} | RFCOMM=${rfcommMode.labelHr} | MFi=${mfiMode.labelHr}",
         )
 
@@ -781,10 +782,13 @@ class ProbeOrchestrator(
         val identity = prefs.loadOrCreateControllerIdentity()
         val videoSourceMode = prefs.videoSourceMode
         val initialMirrorConfig = prefs.readMirrorDisplayConfig()
+        val audioEnabled = prefs.carPlayAudioEnabled
+        val mutePhoneSpeaker = prefs.mutePhoneSpeakerDuringAudio
 
         Thread({
             try {
                 var activeDisplayLabel = ""
+                var activeAudioLabel: String? = null
                 val modePrefix = if (videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR) {
                     "Zrcaljenje + Dock"
                 } else {
@@ -792,6 +796,7 @@ class ProbeOrchestrator(
                 }
                 carPlayRtspSession.runSession(
                     context = context,
+                    prefs = prefs,
                     carNetInfo = carNet,
                     hostStr = infoResult.host,
                     port = infoResult.port,
@@ -802,6 +807,8 @@ class ProbeOrchestrator(
                     videoSourceMode = videoSourceMode,
                     screenCaptureManager = screenCaptureManager,
                     initialMirrorConfig = initialMirrorConfig,
+                    audioEnabled = audioEnabled,
+                    mutePhoneSpeaker = mutePhoneSpeaker,
                     onStageUpdate = { stageHr ->
                         if (sessionGen.get() != gen) return@runSession
                         _state.update {
@@ -809,27 +816,33 @@ class ProbeOrchestrator(
                                 .updateStep(STEP_CARPLAY_VIDEO, StepStatus.IN_PROGRESS, stageHr)
                         }
                     },
+                    onAudioStatusChanged = { audioHr ->
+                        if (sessionGen.get() != gen) return@runSession
+                        activeAudioLabel = audioHr
+                    },
                     onVideoStarted = { display ->
                         if (sessionGen.get() != gen) return@runSession
                         activeDisplayLabel = "${display.width}×${display.height} @ ${display.maxFps}fps ($modePrefix)"
+                        val audioSuffix = activeAudioLabel?.let { " · Zvuk: $it" } ?: ""
                         _state.update {
                             it.copy(
-                                statusHeadlineHr = "✓ SLIKA AKTIVNA U BMW-u! $activeDisplayLabel",
+                                statusHeadlineHr = "✓ AKTIVNO U BMW-u! $activeDisplayLabel$audioSuffix",
                             ).updateStep(
                                 STEP_CARPLAY_VIDEO,
                                 StepStatus.SUCCESS,
-                                "AKTIVAN · $activeDisplayLabel",
+                                "AKTIVAN · $activeDisplayLabel$audioSuffix",
                             )
                         }
                     },
                     onStatsUpdate = { framesSent, fps ->
                         if (sessionGen.get() != gen) return@runSession
                         if (activeDisplayLabel.isNotEmpty()) {
+                            val audioSuffix = activeAudioLabel?.let { " · Zvuk: $it" } ?: ""
                             _state.update {
                                 it.updateStep(
                                     STEP_CARPLAY_VIDEO,
                                     StepStatus.SUCCESS,
-                                    "$activeDisplayLabel · ${fps} fps · $framesSent sličica",
+                                    "$activeDisplayLabel$audioSuffix · ${fps} fps · $framesSent sličica",
                                 )
                             }
                         }

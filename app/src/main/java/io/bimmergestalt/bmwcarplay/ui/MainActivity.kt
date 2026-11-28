@@ -44,6 +44,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.bimmergestalt.bmwcarplay.BuildConfig
 import io.bimmergestalt.bmwcarplay.ProbeApp
 import io.bimmergestalt.bmwcarplay.R
+import io.bimmergestalt.bmwcarplay.audio.CarPlayAudioSender
 import io.bimmergestalt.bmwcarplay.bt.BluetoothConstants
 import io.bimmergestalt.bmwcarplay.bt.DeviceFilter
 import io.bimmergestalt.bmwcarplay.config.ProbePrefs
@@ -66,7 +67,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Main Material 3 Croatian dashboard for BMW CarPlay Probe (Phase 4A: Screen Mirroring + OEM CarPlay Dock).
+ * Main Material 3 Croatian dashboard for BMW CarPlay Probe (Phase 4B: Screen Mirroring + OEM CarPlay Dock + Wi-Fi Audio).
  */
 class MainActivity : AppCompatActivity() {
 
@@ -163,7 +164,10 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         app = application as ProbeApp
         binding.txtHeaderSubtitle.text =
-            "Faza 4A · v${BuildConfig.VERSION_NAME} · Zrcaljenje zaslona + CarPlay Dock (HU_ENTRYNAV2)"
+            "Faza 4B · v${BuildConfig.VERSION_NAME} · Zrcaljenje + CarPlay Dock + Zvuk (HU_ENTRYNAV2)"
+        if (!app.orchestrator.state.value.isRunning) {
+            CarPlayAudioSender.VolumeRestorer.restoreIfNeeded(this, app.prefs, app.logger)
+        }
 
         setupStepViews()
         setupMirrorAndDockCardUi()
@@ -348,7 +352,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 7. Auto-connect on app open switch
+        // 7. Phase 4B CarPlay Wi-Fi audio switches
+        binding.switchCarPlayAudio.isChecked = app.prefs.carPlayAudioEnabled
+        binding.switchMutePhoneAudio.isChecked = app.prefs.mutePhoneSpeakerDuringAudio
+        updateAudioSubControlsVisibility(app.prefs.carPlayAudioEnabled)
+        binding.switchCarPlayAudio.setOnCheckedChangeListener { _, checked ->
+            app.prefs.carPlayAudioEnabled = checked
+            updateAudioSubControlsVisibility(checked)
+            refreshPermissionsUi()
+        }
+        binding.switchMutePhoneAudio.setOnCheckedChangeListener { _, checked ->
+            app.prefs.mutePhoneSpeakerDuringAudio = checked
+        }
+
+        // 8. Auto-connect on app open switch
         binding.switchAutoConnect.isChecked = app.prefs.autoConnectOnOpen
         binding.switchAutoConnect.setOnCheckedChangeListener { _, checked ->
             app.prefs.autoConnectOnOpen = checked
@@ -366,9 +383,16 @@ class MainActivity : AppCompatActivity() {
         updateMirrorGeometryPreview()
     }
 
+    private fun updateAudioSubControlsVisibility(audioEnabled: Boolean) {
+        val vis = if (audioEnabled) View.VISIBLE else View.GONE
+        binding.switchMutePhoneAudio.visibility = vis
+        binding.txtAudioHint.visibility = vis
+    }
+
     private fun updateMirrorControlsVisibility(sourceMode: ProbePrefs.VideoSourceMode) {
         binding.layoutMirrorControls.visibility =
             if (sourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR) View.VISIBLE else View.GONE
+        refreshPermissionsUi()
     }
 
     private fun syncCropSlidersFromPrefs() {
@@ -1128,6 +1152,11 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
             list.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (app.prefs.videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR &&
+            app.prefs.carPlayAudioEnabled
+        ) {
+            list.add(Manifest.permission.RECORD_AUDIO)
         }
         return list
     }

@@ -46,7 +46,7 @@ data class ProbeSessionState(
             StepInfo(STEP_WIFI_CREDS, "4. BMW Wi-Fi podaci (0x5703)"),
             StepInfo(STEP_WIFI_CONNECTED, "5. Spojen na BMW Wi-Fi"),
             StepInfo(STEP_AIRPLAY_INFO, "6. AirPlay /info odgovor (200 OK)"),
-            StepInfo(STEP_CARPLAY_VIDEO, "7. CarPlay Video & Zrcaljenje (H.264)"),
+            StepInfo(STEP_CARPLAY_VIDEO, "7. CarPlay Slika & Zvuk (H.264 + Audio)"),
         )
     }
 

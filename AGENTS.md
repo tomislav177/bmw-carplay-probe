@@ -59,15 +59,13 @@
 3. **FAZA 3 (`v0.3.0`) — TESTIRANO DOMA & ARHIVIRANO (Pivot na Fazu 4A)**:
    - Živi kućni test na Galaxy S25 potvrdio je da lokalni Google Android Auto Head Unit Server (`127.0.0.1:5277`) odgovara `AAP 1.7 (status=0)` za 190 ms, ali na mTLS 1.2 strogo odbija samopotpisane certifikate (`Premature EOF`) i zahtijeva zatvoreni certifikat potpisan Google Automotive Link CA lancem (koji ne ugrađujemo).
    - Iz `v0.3.0` su zadržani stalni potpis APK-a (`app/debug.keystore`), trenutni povratak iz BMW `MENU` (`requestUI` / `changeModes eNOTIFICATION_DONE`), strukturirani `CarPlayHidDecoder` i `Auto-connect`, dok je `aap/` paket čisto uklonjen u `v0.4.0`.
-4. **FAZA 4A (`v0.4.0`) — Zrcaljenje zaslona (`MediaProjection`) + OEM CarPlay Dock + BMW Dodir/iDrive (IMPLEMENTIRANO!)**:
-   - **Zero-distortion OpenGL ES 2.0 kompozitor (`MirrorDockGlRenderer`)**: `MediaProjection` + `VirtualDisplay` (Android 14–17 sukladan: `Callback` prije `createVirtualDisplay`, živo zakretanje preko `virtualDisplay.resize(...)` bez ponovnog stvaranja) + `CarPlayDockRenderer`.
-   - **Dva načina prikaza + položaj Lijevo/Desno + klizači Gore/Dolje (`0–200 px`, spremljeni po načinu)**:
-     - `SMART_CROP_DOCK` (`122 px` dock + `1158×480` karta, zadano `55/55 px` na S25 `2340×1080` → `0 %` distorzije!).
-     - `FIT_WIDE_DOCK` (`240 px` dock s `2×2` ikonama i media kontrolama `⏮ ⏯ ⏭` + `1040×480` karta, zadano `0/0 px` → `0 %` distorzije!).
-   - **4 korisnički prilagodljive aplikacije u docku (`DockAppCatalog`)**: pretraživi izbornik svih instaliranih aplikacija na S25 s pravim ikonama i BAL-sigurnim pokretanjem preko `AccessibilityService`.
-   - **BMW Dodir, iDrive i volan (`BmwTouchAccessibilityService` + `TouchGestureEngine` + `BmwMirrorInputRouter`)**: real-time `continueStroke` za tap/drag/long-press, iDrive kotačić za ciklički fokus 4 dock ikona + Select, iDrive Back/Home i tipke volana za medije (`AudioManager.dispatchMediaKeyEvent`).
-5. **FAZA 4B (`v0.5.0`) — Planirano nakon živog testa Faze 4A u BMW-u**:
-   - Nativni CarPlay zvuk preko Wi-Fi-ja (RTSP `SETUP` Audio stream `type=100/102`, 48 kHz stereo PCM preko ChaCha20 UDP RTP-a) izravno na BMW zvučnike.
+4. **FAZA 4A (`v0.4.0`) — POTVRĐENO UŽIVO U BMW X1 F48 ✓ (`session_20261128_150752.log`)**:
+   - **6 min 49 s neprekidnog zrcaljenja (`22.950+` H.264 okvira, 0 padova!)** uz aktivan 5G internet.
+   - Potvrđen rad OEM CarPlay Docka (Google Karte, Spotify, TuneIn Pro, Telefon, `63% • Dodir OK`, sat), pokretanje aplikacija dodirom na BMW ekranu, povlačenje/pan Google Karti (`17` kontinuiranih dodirnih točaka) i tipka Početna (`GLOBAL_ACTION_HOME`).
+   - Otkriven i dijagnosticiran povremeni Android 14–17 SurfaceFlinger bug kod `VirtualDisplay.resize()` pri rotaciji (stara projekcija `1080×2340` ostajala u novom `2340×1080` bufferu) te 120 Hz prebrzo slanje s S25 LTPO ekrana (120–150 fps prema 60 fps dekoderu).
+5. **FAZA 4B (`v0.5.0`) — CarPlay Wi-Fi zvuk aplikacija + ispravak rotacije zaslona (IMPLEMENTIRANO!)**:
+   - **Nativni CarPlay Wi-Fi zvuk (`audio/`)**: `CarPlayAudioNegotiator` čita `audioFormats`/`audioLatencies` iz kriptiranog `/info` (za BMW `HU_ENTRYNAV2`: `type=102/media`, `0x00C00000` = AAC-LC `48 kHz` / `44.1 kHz` stereo, `65 ms`), pregovara audio `SETUP` prije `RECORD`, hvata zvuk aplikacija preko `AudioPlaybackCapture` (`MediaProjection` + `RECORD_AUDIO`), hardverski kodira sirove `1024`-uzorčne AAC-LC okvire (`AacLcAudioEncoder`, `256 kbps`), kriptira ChaCha20-Poly1305 (`CarPlayAudioFraming`) i šalje preko `carNetwork` UDP RTP + `PT=0xD4` AudioSync na BMW zvučnike uz opcionalno utišavanje zvučnika mobitela i poštivanje BMW `changeModes` vlasništva zvuka.
+   - **Ispravak rotacije zaslona (`ScreenCaptureManager` + `MirrorDockGlRenderer`)**: atomski redoslijed `vd.surface = null` → GL `SurfaceTexture.setDefaultBufferSize` + novi `Surface` → `vd.resize` → `vd.surface = novi` + `onCapturedContentResize` (API 34+) + `350 ms` settle provjera + `Display.Mode`/rotacija + glatko ograničenje na `60 fps`.
 
 ---
 
@@ -77,7 +75,7 @@
 app/src/main/java/io/bimmergestalt/bmwcarplay/
 ├── ProbeApp.kt                       # Globalni disk crash-logger + inicijalizacija zadanih dock ikona (0% u mirovanju)
 ├── config/
-│   └── ProbePrefs.kt                 # Postavke (BT MAC, ciljani BMW, izvor slike Mirror/Test, raspored, dock L/D, rezanje G/D, 4 dock appa, auto-spajanje, MFi, RFCOMM, HomeKit Ed25519)
+│   └── ProbePrefs.kt                 # Postavke (BT MAC, ciljani BMW, izvor slike, raspored, dock L/D, rezanje G/D, 4 dock appa, CarPlay zvuk + utišavanje mobitela, auto-spajanje, MFi, RFCOMM, HomeKit Ed25519)
 ├── diag/
 │   ├── DiagnosticLogger.kt           # Live log + automatsko spremanje filesDir/logs/session_*.log (zadnjih 10)
 │   └── HexDump.kt                    # Čitljiv HEX/ASCII ispis i sanitizacija NUL bajtova
@@ -107,8 +105,13 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │   ├── CarPlayDockLayout.kt          # Čista Kotlin geometrija i hit-testing za tanki (122px) i širi (240px) OEM dock
 │   ├── DockAppCatalog.kt             # Popis instaliranih aplikacija, pametni S25 prijedlozi, ikone i BAL-sigurno pokretanje
 │   ├── CarPlayDockRenderer.kt        # Canvas crtanje tamnog OEM BMW/CarPlay docka (sat, baterija, 4 ikone, fokus, mediji, Natrag/Početna)
-│   ├── ScreenCaptureManager.kt       # Android 14–17 MediaProjection + VirtualDisplay uz živo zakretanje (resize)
-│   └── MirrorDockGlRenderer.kt       # EGL14/GLES20 hardverski kompozitor (OES zrcaljenje + 2D Dock + live reload postavki)
+│   ├── ScreenCaptureManager.kt       # Android 14–17 MediaProjection + atomski SurfaceFlinger rebind pri rotaciji + token za AudioPlaybackCapture
+│   └── MirrorDockGlRenderer.kt       # EGL14/GLES20 hardverski kompozitor (OES zrcaljenje + 2D Dock + 60 fps pacing + live reload postavki)
+├── audio/
+│   ├── CarPlayAudioNegotiator.kt     # Čisti Kotlin parser /info audioFormats/audioLatencies + RTSP SETUP (type=102 AAC-LC / type=100 PCM)
+│   ├── CarPlayAudioFraming.kt        # Čisti Kotlin ChaCha20-Poly1305 RTP audio okvir + 20B PT=0xD4 AudioSyncPacket + PCM peak metrika
+│   ├── AacLcAudioEncoder.kt          # MediaCodec PCM16-LE -> sirovi 1024-uzorčni AAC-LC okviri (256/192 kbps)
+│   └── CarPlayAudioSender.kt         # AudioPlaybackCapture -> AAC-LC/PCM UDP RTP + AudioSync na carNetwork + utišavanje/vraćanje zvučnika mobitela
 ├── input/
 │   ├── TouchGestureEngine.kt         # Čista Kotlin state-mašina za streaming continueStroke (tap, live drag, long-press, double-tap, watchdog)
 │   ├── BmwTouchAccessibilityService.kt # AccessibilityService (canPerformGestures, BAL-sigurno pokretanje appova, pasivno praćenje aktivne app)
@@ -129,18 +132,18 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │       ├── TimingServer.kt           # UDP NTP timing server (0xD2 -> 0xD3) na carNetwork
 │       ├── VirtualIap2Tunnel.kt      # Virtualni Wi-Fi iAP2 handoff preko iAPSendMessage (FIFO worker)
 │       ├── CarPlayHidDecoder.kt      # Fleksibilni top-level/params hidSendReport ekstraktor + strukturirani BMW Touch/Knob/Media/Phone dekoder
-│       └── CarPlayRtspSession.kt     # Kompletan CarPlay RTSP + Event + MENU povratak + 3x Keep-Alive + Mirror/Test Video orkestrator
+│       └── CarPlayRtspSession.kt     # Kompletan CarPlay RTSP + Event + MENU povratak + Audio SETUP/changeModes + 3x Keep-Alive + Video & Audio orkestrator
 ├── video/
 │   ├── CarPlayVideoFraming.kt        # 128-bajtno zaglavlje (VideoConfig/VideoFrame/KeepAlive opcode=5), avcC, SPS level 40
 │   ├── CarPlayVideoSender.kt         # MediaCodec H.264 (6.5 Mbps, BT.709, B=0) -> ChaCha20 TCP dataPort
 │   └── TestPatternRenderer.kt        # Faza 2A dijagnostička slika (2 px obrub, gradijenti, Touch križić + iDrive)
 ├── session/
 │   ├── ProbeSessionState.kt          # Stanje 7 vizualnih koraka i MediaProjection status
-│   └── ProbeOrchestrator.kt          # Orkestrator BT -> iAP2 -> Wi-Fi -> mDNS -> /info -> CarPlay Video & Mirror
+│   └── ProbeOrchestrator.kt          # Orkestrator BT -> iAP2 -> Wi-Fi -> mDNS -> /info -> CarPlay Video, Mirror & Audio
 ├── service/
 │   └── ProbeForegroundService.kt     # ForegroundService (connectedDevice|mediaProjection), PARTIAL_WAKE_LOCK, gumb Zaustavi
 └── ui/
-    └── MainActivity.kt               # Material 3 sučelje na hrvatskom, klizači rezanja, 4 dock ikone, Pristupačnost, live log
+    └── MainActivity.kt               # Material 3 sučelje na hrvatskom, klizači rezanja, 4 dock ikone, CarPlay zvuk, Pristupačnost, live log
 ```
 
 ---

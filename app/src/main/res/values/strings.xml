@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">BMW CarPlay Probe</string>
-    <string name="app_subtitle">Faza 4A · Zrcaljenje zaslona + CarPlay Dock (HU_ENTRYNAV2)</string>
+    <string name="app_subtitle">Faza 4B · Zrcaljenje zaslona + CarPlay Dock + Zvuk (HU_ENTRYNAV2)</string>
 
     <string name="notif_channel_name">BMW CarPlay Probe sesija</string>
-    <string name="notif_channel_desc">Aktivna sesija zrcaljenja zaslona, CarPlay Docka i bežične BMW veze</string>
+    <string name="notif_channel_desc">Aktivna sesija zrcaljenja zaslona, CarPlay Docka, zvuka i bežične BMW veze</string>
     <string name="notif_alert_channel_name">BMW Wi-Fi spreman (hitna obavijest)</string>
     <string name="notif_alert_channel_desc">Obavijest za brzi povratak u aplikaciju kad BMW pošalje 0x5703 Wi-Fi podatke</string>
 
@@ -14,11 +14,11 @@
 
     <!-- Permissions -->
     <string name="permissions_title">Potrebne dozvole</string>
-    <string name="permissions_missing_desc">Prije pokretanja potrebno je odobriti Bluetooth, Wi-Fi, lokaciju i obavijesti.</string>
+    <string name="permissions_missing_desc">Potrebno je odobriti Bluetooth, Wi-Fi, lokaciju, obavijesti i dozvolu zvuka (za prijenos zvuka aplikacija u BMW — mikrofon se ne snima).</string>
     <string name="btn_grant_permissions">Odobri sve dozvole</string>
 
-    <!-- Phase 4A Screen Mirror + CarPlay Dock Card -->
-    <string name="card_mirror_title">Zrcaljenje zaslona &amp; CarPlay Dock (Faza 4A)</string>
+    <!-- Phase 4B Screen Mirror + CarPlay Dock + Audio Card -->
+    <string name="card_mirror_title">Zrcaljenje, CarPlay Dock &amp; Zvuk (Faza 4B)</string>
     <string name="label_video_source">Izvor slike za BMW zaslon</string>
     <string name="label_mirror_layout">Način prikaza i širina docka</string>
     <string name="label_dock_side">Položaj CarPlay docka</string>
@@ -32,6 +32,9 @@
     <string name="btn_enable_accessibility">Uključi Pristupačnost</string>
     <string name="btn_app_info_restricted">Info (⋮ Dopusti ograničene)</string>
     <string name="accessibility_restricted_tip">Samsung Android 13–17: ako je prekidač siv, prvo klikni Info → ⋮ (gore desno) → Dopusti ograničene postavke.</string>
+    <string name="switch_carplay_audio">Zvuk aplikacija na BMW zvučnike (CarPlay Wi-Fi)</string>
+    <string name="switch_mute_phone_audio">Utišaj zvučnik mobitela dok svira u BMW-u</string>
+    <string name="audio_capture_hint">Hvata zvuk aplikacija (Karte, Spotify, TuneIn) bez mikrofona. Ako na S25 zvuk bude tih kad je utišan, isključi utišavanje mobitela.</string>
     <string name="switch_auto_connect">Automatski spoji pri otvaranju (1 klik / Samsung Rutine)</string>
 
     <!-- Settings card -->

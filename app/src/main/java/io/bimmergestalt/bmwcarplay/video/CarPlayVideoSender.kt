@@ -242,11 +242,15 @@ class CarPlayVideoSender(
                 }
             }
         } catch (e: IOException) {
-            endReason = "BMW zatvorio video dataPort: ${e.message}"
-            logger.log("VIDEO", "✗ $endReason")
+            if (running.get()) {
+                endReason = "BMW zatvorio video dataPort: ${e.message}"
+                logger.log("VIDEO", "✗ $endReason")
+            }
         } catch (e: Exception) {
-            endReason = "Greška u video petlji: ${e.message}"
-            logger.log("VIDEO", "✗ $endReason")
+            if (running.get()) {
+                endReason = "Greška u video petlji: ${e.message}"
+                logger.log("VIDEO", "✗ $endReason")
+            }
         } finally {
             stop()
             onEnded(endReason)
