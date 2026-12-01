@@ -13,13 +13,45 @@ object SpotifyWebPolicy {
 
     const val SPOTIFY_WEB_URL = "https://open.spotify.com/"
 
+    const val FALLBACK_CHROME_VERSION = "131.0.0.0"
+
     /**
-     * Clean Desktop Linux Chrome User-Agent without `; wv` or `Mobile` markers:
-     * 1. Causes `open.spotify.com` to serve the full Desktop Web Player (Widevine EME + Connect).
-     * 2. Prevents OAuth identity providers (Google/Apple/Facebook) from rejecting Android WebView.
+     * Fallback Desktop Linux Chrome User-Agent without `; wv` or `Mobile` markers.
+     * At runtime [buildDesktopChromeUserAgent] upgrades the `Chrome/<ver>` token to match the
+     * actual auto-updated Android System WebView Chromium version installed on the phone.
      */
     const val DESKTOP_CHROME_USER_AGENT =
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$FALLBACK_CHROME_VERSION Safari/537.36"
+
+    private val FULL_CHROME_VERSION_REGEX = Regex("""Chrome/(\d+\.\d+\.\d+\.\d+)""")
+    private val MAJOR_CHROME_VERSION_REGEX = Regex("""Chrome/(\d+)""")
+    private const val MIN_MODERN_CHROME_MAJOR = 120
+
+    /**
+     * Builds a clean Desktop Linux Chrome User-Agent using the live Chromium version extracted from
+     * `WebSettings.getDefaultUserAgent(context)` so Spotify Web never expires with "Browser not
+     * supported" as Android System WebView auto-updates via Play Store.
+     */
+    fun buildDesktopChromeUserAgent(defaultWebViewUserAgent: String?): String {
+        val version = extractChromeVersion(defaultWebViewUserAgent) ?: FALLBACK_CHROME_VERSION
+        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$version Safari/537.36"
+    }
+
+    /** Extracts a modern Chrome version string (major >= 120) from a default WebView User-Agent. */
+    fun extractChromeVersion(defaultWebViewUserAgent: String?): String? {
+        val raw = defaultWebViewUserAgent?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val fullMatch = FULL_CHROME_VERSION_REGEX.find(raw)?.groupValues?.getOrNull(1)
+        if (fullMatch != null) {
+            val major = fullMatch.substringBefore('.').toIntOrNull() ?: 0
+            if (major >= MIN_MODERN_CHROME_MAJOR) return fullMatch
+        }
+        val majorMatch = MAJOR_CHROME_VERSION_REGEX.find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (majorMatch != null && majorMatch >= MIN_MODERN_CHROME_MAJOR) {
+            return "$majorMatch.0.0.0"
+        }
+        return null
+    }
 
     /** Mirrors `android.webkit.PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID` for JVM testability. */
     const val RESOURCE_PROTECTED_MEDIA_ID = "android.webkit.resource.PROTECTED_MEDIA_ID"

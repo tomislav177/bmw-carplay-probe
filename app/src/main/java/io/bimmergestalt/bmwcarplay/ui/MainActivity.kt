@@ -226,6 +226,11 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateMirrorGeometryPreview()
+    }
+
     override fun onDestroy() {
         app.spotifyWebHost.unregisterBackgroundAnchor(binding.spotifyBgAnchor)
         if (isFinishing && !app.orchestrator.state.value.isRunning) {

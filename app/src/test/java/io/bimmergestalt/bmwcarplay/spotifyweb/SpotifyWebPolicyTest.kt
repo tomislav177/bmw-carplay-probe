@@ -171,4 +171,29 @@ class SpotifyWebPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun buildDesktopChromeUserAgent_usesLiveWebViewChromeVersionWithSafeFallback() {
+        val s25WebViewUa =
+            "Mozilla/5.0 (Linux; Android 17; SM-S931B Build/TEST; wv) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Version/4.0 Chrome/142.0.7420.89 Mobile Safari/537.36"
+        val built = SpotifyWebPolicy.buildDesktopChromeUserAgent(s25WebViewUa)
+        assertTrue(built.contains("Chrome/142.0.7420.89"))
+        assertTrue(built.contains("X11; Linux x86_64"))
+        assertFalse(built.contains("; wv"))
+        assertFalse(built.contains("Mobile"))
+        assertFalse(built.contains("Android"))
+
+        val majorOnly = SpotifyWebPolicy.buildDesktopChromeUserAgent("Chrome/139 Safari/537.36")
+        assertTrue(majorOnly.contains("Chrome/139.0.0.0"))
+
+        assertEquals(
+            SpotifyWebPolicy.DESKTOP_CHROME_USER_AGENT,
+            SpotifyWebPolicy.buildDesktopChromeUserAgent(null),
+        )
+        assertEquals(
+            SpotifyWebPolicy.DESKTOP_CHROME_USER_AGENT,
+            SpotifyWebPolicy.buildDesktopChromeUserAgent("Chrome/88.0.4324.181"),
+        )
+    }
 }

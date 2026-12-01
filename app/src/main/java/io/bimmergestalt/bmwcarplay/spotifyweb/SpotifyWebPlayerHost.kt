@@ -327,6 +327,10 @@ class SpotifyWebPlayerHost(
         val wrapper = MutableContextWrapper(activityContext)
         contextWrapper = wrapper
 
+        val defaultUa = runCatching { WebSettings.getDefaultUserAgent(appContext) }.getOrNull()
+        val desktopUa = SpotifyWebPolicy.buildDesktopChromeUserAgent(defaultUa)
+        val chromeVerLabel = SpotifyWebPolicy.extractChromeVersion(desktopUa) ?: SpotifyWebPolicy.FALLBACK_CHROME_VERSION
+
         val view = BackgroundAudioWebView(wrapper).apply {
             setBackgroundColor(Color.parseColor("#121212"))
             isFocusable = true
@@ -341,7 +345,7 @@ class SpotifyWebPlayerHost(
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 mediaPlaybackRequiresUserGesture = false
-                userAgentString = SpotifyWebPolicy.DESKTOP_CHROME_USER_AGENT
+                userAgentString = desktopUa
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 setSupportZoom(true)
@@ -456,7 +460,7 @@ class SpotifyWebPlayerHost(
         }
         logger.log(
             "SPOTIFY-WEB",
-            "Pokrećem službeni Spotify Web Player (Desktop Chrome UA + Widevine EME DRM) → ${SpotifyWebPolicy.SPOTIFY_WEB_URL}",
+            "Pokrećem službeni Spotify Web Player (Desktop Chrome/$chromeVerLabel + Widevine EME DRM) → ${SpotifyWebPolicy.SPOTIFY_WEB_URL}",
         )
         view.loadUrl(SpotifyWebPolicy.SPOTIFY_WEB_URL)
         return view
@@ -515,6 +519,14 @@ class SpotifyWebPlayerHost(
                 super.onWindowVisibilityChanged(View.VISIBLE)
             } else {
                 super.onWindowVisibilityChanged(visibility)
+            }
+        }
+
+        override fun onVisibilityAggregated(isVisible: Boolean) {
+            if (allowBackgroundPlayback && !isVisible) {
+                super.onVisibilityAggregated(true)
+            } else {
+                super.onVisibilityAggregated(isVisible)
             }
         }
     }

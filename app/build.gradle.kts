@@ -11,8 +11,8 @@ android {
         applicationId = "io.bimmergestalt.bmwcarplay"
         minSdk = 31
         targetSdk = 34
-        versionCode = 22
-        versionName = "1.1.1-spotify-web"
+        versionCode = 23
+        versionName = "1.1.2-spotify-web"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

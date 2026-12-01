@@ -267,6 +267,7 @@ class CarPlayRtspSession(
         sessionOnAudioStatusChanged = onAudioStatusChanged
         sessionSpotifyWebHost = spotifyWebHost
         spotifyWebHost?.setOnPlaybackStartedListener {
+            audioSenderRef.get()?.releasePauseFocusForLocalPlayback("Spotify Web počeo svirati")
             attemptUserInitiatedAudioRetake("Spotify Web Player pokrenuo reprodukciju")
         }
         sessionTakesAudio = audioEnabled && videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR
