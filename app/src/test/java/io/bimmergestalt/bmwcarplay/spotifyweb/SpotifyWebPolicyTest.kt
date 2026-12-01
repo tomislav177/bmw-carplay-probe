@@ -1,0 +1,142 @@
+package io.bimmergestalt.bmwcarplay.spotifyweb
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SpotifyWebPolicyTest {
+
+    @Test
+    fun desktopUserAgent_hasNoWebViewOrMobileMarkers() {
+        val ua = SpotifyWebPolicy.DESKTOP_CHROME_USER_AGENT
+        assertTrue(ua.contains("Chrome/"))
+        assertTrue(ua.contains("X11; Linux x86_64"))
+        assertFalse(ua.contains("; wv"))
+        assertFalse(ua.contains("Mobile"))
+        assertFalse(ua.contains("Android"))
+    }
+
+    @Test
+    fun shouldBlockExternalNavigation_allowsHttpHttpsAndBlocksAppSchemes() {
+        assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("https://open.spotify.com/"))
+        assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("https://accounts.spotify.com/en/login"))
+        assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("https://accounts.google.com/o/oauth2/v2/auth"))
+        assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("http://open.spotify.com/playlist/123"))
+        assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("about:blank"))
+        assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("blob:https://open.spotify.com/abc"))
+
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("spotify:track:123456"))
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("intent://open.spotify.com/#Intent;scheme=https;end"))
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("market://details?id=com.spotify.music"))
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("samsungapps://ProductDetail/com.spotify.music"))
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation(""))
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation(null))
+    }
+
+    @Test
+    fun isSpotifyWebOrigin_matchesOnlyOpenSpotifyHost() {
+        assertTrue(SpotifyWebPolicy.isSpotifyWebOrigin("https://open.spotify.com/"))
+        assertTrue(SpotifyWebPolicy.isSpotifyWebOrigin("https://open.spotify.com/collection/tracks"))
+        assertFalse(SpotifyWebPolicy.isSpotifyWebOrigin("https://accounts.spotify.com/login"))
+        assertFalse(SpotifyWebPolicy.isSpotifyWebOrigin("https://evil-open.spotify.com.example.com/"))
+        assertFalse(SpotifyWebPolicy.isSpotifyWebOrigin(null))
+    }
+
+    @Test
+    fun filterGrantableWebPermissions_grantsOnlyProtectedMediaId() {
+        val granted = SpotifyWebPolicy.filterGrantableWebPermissions(
+            arrayOf(
+                "android.webkit.resource.AUDIO_CAPTURE",
+                SpotifyWebPolicy.RESOURCE_PROTECTED_MEDIA_ID,
+                "android.webkit.resource.VIDEO_CAPTURE",
+            ),
+        )
+        assertArrayEquals(arrayOf(SpotifyWebPolicy.RESOURCE_PROTECTED_MEDIA_ID), granted)
+
+        val deniedAll = SpotifyWebPolicy.filterGrantableWebPermissions(
+            arrayOf("android.webkit.resource.AUDIO_CAPTURE", "android.webkit.resource.VIDEO_CAPTURE"),
+        )
+        assertEquals(0, deniedAll.size)
+        assertEquals(0, SpotifyWebPolicy.filterGrantableWebPermissions(null).size)
+    }
+
+    @Test
+    fun shouldRouteMediaCommandToWebPlayer_respectsSpotifyAndExternalApps() {
+        // Inactive -> never route to web player
+        assertFalse(
+            SpotifyWebPolicy.shouldRouteMediaCommandToWebPlayer(
+                webActive = false,
+                webPlaying = false,
+                webUiVisible = false,
+                externalMusicActive = false,
+            ),
+        )
+        // Playing in background while Google Maps is visible -> control Spotify Web
+        assertTrue(
+            SpotifyWebPolicy.shouldRouteMediaCommandToWebPlayer(
+                webActive = true,
+                webPlaying = true,
+                webUiVisible = false,
+                externalMusicActive = true,
+            ),
+        )
+        // Paused in background, nothing else playing -> resume Spotify Web
+        assertTrue(
+            SpotifyWebPolicy.shouldRouteMediaCommandToWebPlayer(
+                webActive = true,
+                webPlaying = false,
+                webUiVisible = false,
+                externalMusicActive = false,
+            ),
+        )
+        // Paused in background while TuneIn is actively playing -> let TuneIn keep steering-wheel keys!
+        assertFalse(
+            SpotifyWebPolicy.shouldRouteMediaCommandToWebPlayer(
+                webActive = true,
+                webPlaying = false,
+                webUiVisible = false,
+                externalMusicActive = true,
+            ),
+        )
+        // Spotify Web screen is open in front -> control Spotify Web
+        assertTrue(
+            SpotifyWebPolicy.shouldRouteMediaCommandToWebPlayer(
+                webActive = true,
+                webPlaying = false,
+                webUiVisible = true,
+                externalMusicActive = true,
+            ),
+        )
+    }
+
+    @Test
+    fun cleanTrackLabel_formatsArtistAndTitleAndIgnoresGenericTitles() {
+        assertEquals(
+            "Daft Punk – Instant Crush",
+            SpotifyWebPolicy.cleanTrackLabel("Instant Crush", "Daft Punk", "Spotify – Web Player"),
+        )
+        assertEquals(
+            "Daft Punk - Instant Crush",
+            SpotifyWebPolicy.cleanTrackLabel("Daft Punk - Instant Crush", "Daft Punk", null),
+        )
+        assertEquals(
+            "Midnight City • M83",
+            SpotifyWebPolicy.cleanTrackLabel("", "", "Midnight City • M83"),
+        )
+        assertNull(SpotifyWebPolicy.cleanTrackLabel("", "", "Spotify – Web Player: Music for everyone"))
+        assertNull(SpotifyWebPolicy.cleanTrackLabel(null, null, "Spotify"))
+    }
+
+    @Test
+    fun jsForMediaCommand_targetsSpotifyTestIdsForAllCommands() {
+        assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.PAUSE).contains("control-button-playpause"))
+        assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.PLAY).contains("control-button-playpause"))
+        assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.PLAY_PAUSE).contains("control-button-playpause"))
+        assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.NEXT).contains("control-button-skip-forward"))
+        assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.PREV).contains("control-button-skip-back"))
+        assertTrue(SpotifyWebPolicy.JS_FORCE_DESKTOP_VIEWPORT.contains("width=1024"))
+    }
+}

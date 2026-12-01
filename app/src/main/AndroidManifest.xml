@@ -48,6 +48,7 @@
 
     <application
         android:name=".ProbeApp"
+        android:allowAudioPlaybackCapture="true"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -65,6 +66,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Embedded official Spotify Web Player (Widevine EME DRM -> CarPlay AudioPlaybackCapture) -->
+        <activity
+            android:name=".spotifyweb.SpotifyWebPlayerActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:label="@string/spotify_web_activity_title"
+            android:launchMode="singleTop" />
 
         <!-- Zero background activity when stopped: no BOOT_COMPLETED, no WorkManager -->
         <service

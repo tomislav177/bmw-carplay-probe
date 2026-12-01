@@ -30,6 +30,7 @@ import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_IDEN
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_WIFI_CONNECTED
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_WIFI_CREDS
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.StepStatus
+import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerHost
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,6 +54,7 @@ class ProbeOrchestrator(
     private val context: Context,
     private val prefs: ProbePrefs,
     private val logger: DiagnosticLogger,
+    private val spotifyWebHost: SpotifyWebPlayerHost,
 ) {
     private data class PendingWifiJoin(
         val gen: Long,
@@ -335,6 +337,7 @@ class ProbeOrchestrator(
         carPlayRtspSession.stop()
         videoSessionRunning.set(false)
         if (releaseProjection) {
+            spotifyWebHost.shutdown("kraj CarPlay sesije")
             screenCaptureManager.stopAndReleaseAll()
         }
         infoClient.stop()
@@ -833,6 +836,7 @@ class ProbeOrchestrator(
                     initialMirrorConfig = initialMirrorConfig,
                     audioEnabled = audioEnabled,
                     mutePhoneSpeaker = mutePhoneSpeaker,
+                    spotifyWebHost = spotifyWebHost,
                     onStageUpdate = { stageHr ->
                         if (sessionGen.get() != gen) return@runSession
                         _state.update {

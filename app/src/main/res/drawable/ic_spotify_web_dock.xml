@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+
+    <!-- Full-bleed deep Spotify obsidian background (clipped to squircle by CarPlayDockRenderer) -->
+    <path
+        android:fillColor="#101814"
+        android:pathData="M0,0h96v96h-96z" />
+
+    <!-- Vibrant emerald circle badge -->
+    <path
+        android:fillColor="#1DB954"
+        android:pathData="M48,14a34,34 0 1,0 0,68a34,34 0 1,0 0,-68z" />
+
+    <!-- Three crisp acoustic wave arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M29,39.5 Q48,33.5 67,41.5"
+        android:strokeColor="#0D1410"
+        android:strokeLineCap="round"
+        android:strokeWidth="5.2" />
+
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M32.5,50.5 Q48,45.8 63.5,52.2"
+        android:strokeColor="#0D1410"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.6" />
+
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M36,60.8 Q48,57.2 60,62.4"
+        android:strokeColor="#0D1410"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.0" />
+</vector>

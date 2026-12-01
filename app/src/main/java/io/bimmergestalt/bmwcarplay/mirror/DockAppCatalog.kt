@@ -5,8 +5,11 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
+import androidx.core.content.ContextCompat
+import io.bimmergestalt.bmwcarplay.R
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
 import io.bimmergestalt.bmwcarplay.input.BmwTouchAccessibilityService
+import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerActivity
 import java.text.Collator
 import java.util.Locale
 
@@ -16,6 +19,10 @@ import java.util.Locale
  * apps safely under Android 14–17 Background Activity Launch (BAL) rules.
  */
 object DockAppCatalog {
+
+    const val PACKAGE_SPOTIFY_WEB = "io.bimmergestalt.bmwcarplay.SPOTIFY_WEB"
+    private const val LABEL_SPOTIFY_WEB_SHORT = "Spotify Web"
+    private const val LABEL_SPOTIFY_WEB_PICKER = "Spotify Web (BMW zvuk)"
 
     data class InstalledApp(
         val packageName: String,
@@ -77,7 +84,12 @@ object DockAppCatalog {
             seen[pkg] = InstalledApp(packageName = pkg, label = label)
         }
         val collator = Collator.getInstance(Locale("hr", "HR"))
-        return seen.values.sortedWith { a, b -> collator.compare(a.label, b.label) }
+        val sortedInstalled = seen.values.sortedWith { a, b -> collator.compare(a.label, b.label) }
+        val builtInSpotifyWeb = InstalledApp(
+            packageName = PACKAGE_SPOTIFY_WEB,
+            label = LABEL_SPOTIFY_WEB_PICKER,
+        )
+        return listOf(builtInSpotifyWeb) + sortedInstalled
     }
 
     fun suggestDefaultPackages(context: Context): List<String?> {
@@ -98,6 +110,7 @@ object DockAppCatalog {
 
     fun getAppLabel(context: Context, packageName: String?): String {
         if (packageName.isNullOrBlank()) return "Prazno"
+        if (packageName == PACKAGE_SPOTIFY_WEB) return LABEL_SPOTIFY_WEB_SHORT
         val pm = context.packageManager
         return runCatching {
             val info = pm.getApplicationInfo(packageName, 0)
@@ -107,6 +120,9 @@ object DockAppCatalog {
 
     fun loadAppIconDrawable(context: Context, packageName: String?): Drawable? {
         if (packageName.isNullOrBlank()) return null
+        if (packageName == PACKAGE_SPOTIFY_WEB) {
+            return ContextCompat.getDrawable(context, R.drawable.ic_spotify_web_dock)
+        }
         return runCatching { context.packageManager.getApplicationIcon(packageName) }.getOrNull()
     }
 
@@ -115,7 +131,6 @@ object DockAppCatalog {
         packages: List<String?>,
         iconSizePx: Int = 96,
     ): List<DockSlotVisual> {
-        val pm = context.packageManager
         return (0 until MirrorDisplayConfig.DOCK_SLOT_COUNT).map { slot ->
             val pkg = packages.getOrNull(slot)?.takeIf { it.isNotBlank() }
             if (pkg == null) {
@@ -123,7 +138,7 @@ object DockAppCatalog {
             } else {
                 val label = getAppLabel(context, pkg)
                 val bmp = runCatching {
-                    val drawable = pm.getApplicationIcon(pkg)
+                    val drawable = loadAppIconDrawable(context, pkg) ?: return@runCatching null
                     drawableToBitmap(drawable, iconSizePx)
                 }.getOrNull()
                 DockSlotVisual(slot, pkg, label, bmp)
@@ -132,13 +147,22 @@ object DockAppCatalog {
     }
 
     fun launchApp(context: Context, packageName: String, logger: DiagnosticLogger): Boolean {
-        val pm = context.packageManager
-        val launchIntent = pm.getLaunchIntentForPackage(packageName)?.apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or
-                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
-            )
+        val launchIntent = if (packageName == PACKAGE_SPOTIFY_WEB) {
+            Intent(context, SpotifyWebPlayerActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                )
+            }
+        } else {
+            context.packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                )
+            }
         }
         if (launchIntent == null) {
             logger.log("DOCK", "✗ Aplikacija '$packageName' nema pokretačku aktivnost")

@@ -217,6 +217,7 @@ class ProbeForegroundService : Service() {
                 app.logger.log("SESIJA", "Aplikacija uklonjena iz nedavnih zadataka (onTaskRemoved) — uredno zaustavljam sesiju i vraćam glasnoću")
                 app.orchestrator.stop()
             } else {
+                app.spotifyWebHost.shutdown("uklonjeno iz nedavnih zadataka")
                 io.bimmergestalt.bmwcarplay.audio.CarPlayAudioSender.VolumeRestorer.restoreIfNeeded(
                     context = this,
                     prefs = app.prefs,

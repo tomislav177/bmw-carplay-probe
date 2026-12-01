@@ -1,0 +1,268 @@
+package io.bimmergestalt.bmwcarplay.spotifyweb
+
+import java.net.URI
+import java.util.Locale
+
+/**
+ * Pure Kotlin policies, URL/permission filters, and DOM media control snippets for the embedded
+ * official Spotify Web Player (`https://open.spotify.com`) inside Android WebView.
+ *
+ * Kept free of Android framework classes so every rule is fast and directly JVM unit-tested.
+ */
+object SpotifyWebPolicy {
+
+    const val SPOTIFY_WEB_URL = "https://open.spotify.com/"
+
+    /**
+     * Clean Desktop Linux Chrome User-Agent without `; wv` or `Mobile` markers:
+     * 1. Causes `open.spotify.com` to serve the full Desktop Web Player (Widevine EME + Connect).
+     * 2. Prevents OAuth identity providers (Google/Apple/Facebook) from rejecting Android WebView.
+     */
+    const val DESKTOP_CHROME_USER_AGENT =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    /** Mirrors `android.webkit.PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID` for JVM testability. */
+    const val RESOURCE_PROTECTED_MEDIA_ID = "android.webkit.resource.PROTECTED_MEDIA_ID"
+
+    const val JS_BRIDGE_NAME = "BmwSpotifyBridge"
+
+    enum class MediaCommand(val labelHr: String) {
+        PLAY_PAUSE("Play/Pauza"),
+        PLAY("Play"),
+        PAUSE("Pauza"),
+        NEXT("Sljedeća"),
+        PREV("Prethodna"),
+    }
+
+    /**
+     * Decides whether WebView navigation must be blocked to prevent Android App Links or custom
+     * URI schemes from launching the external native Spotify app, Play Store, or Chrome.
+     *
+     * Returns `false` to allow loading inside our WebView (`http`, `https`, `about:blank`, `blob`, `data`),
+     * and `true` to block external app handoffs (`spotify:`, `intent:`, `market:`, `samsungapps:`, etc.).
+     */
+    fun shouldBlockExternalNavigation(url: String?): Boolean {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) return true
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower == "about:blank") return false
+        val colonIdx = lower.indexOf(':')
+        if (colonIdx <= 0) return true
+        val scheme = lower.substring(0, colonIdx)
+        return when (scheme) {
+            "http", "https", "blob", "data" -> false
+            else -> true
+        }
+    }
+
+    /** Returns true if the URL belongs to Spotify's official web player origin (`open.spotify.com`). */
+    fun isSpotifyWebOrigin(url: String?): Boolean {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        return runCatching {
+            val host = URI(trimmed).host?.lowercase(Locale.ROOT).orEmpty()
+            host == "open.spotify.com" || host.endsWith(".open.spotify.com")
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Strictly grants ONLY `RESOURCE_PROTECTED_MEDIA_ID` (official Widevine EME DRM for licensed
+     * Spotify playback). Camera, microphone, MIDI, and all other web permissions are never granted.
+     */
+    fun filterGrantableWebPermissions(requestedResources: Array<String>?): Array<String> {
+        if (requestedResources.isNullOrEmpty()) return emptyArray()
+        return requestedResources.filter { it == RESOURCE_PROTECTED_MEDIA_ID }.toTypedArray()
+    }
+
+    /**
+     * Determines whether BMW steering-wheel / CarPlay Dock media keys should control the embedded
+     * Spotify Web Player rather than dispatching a generic Android `KeyEvent` to external apps.
+     *
+     * - If Spotify Web is actively playing -> always control Spotify Web (even while Maps is visible).
+     * - If Spotify Web UI is currently on screen -> control Spotify Web.
+     * - If Spotify Web is loaded in background and no other external media app (e.g. TuneIn) is playing ->
+     *   control Spotify Web so pressing Play resumes the paused playlist.
+     * - If Spotify Web is paused in background while TuneIn/NewPipe is playing -> let TuneIn handle it!
+     */
+    fun shouldRouteMediaCommandToWebPlayer(
+        webActive: Boolean,
+        webPlaying: Boolean,
+        webUiVisible: Boolean,
+        externalMusicActive: Boolean,
+    ): Boolean {
+        if (!webActive) return false
+        if (webPlaying) return true
+        if (webUiVisible) return true
+        return !externalMusicActive
+    }
+
+    /** Formats a clean, compact Croatian/universal track title from MediaSession metadata or `document.title`. */
+    fun cleanTrackLabel(rawTitle: String?, rawArtist: String?, documentTitle: String?): String? {
+        val title = rawTitle?.trim().orEmpty()
+        val artist = rawArtist?.trim().orEmpty()
+        if (title.isNotEmpty()) {
+            return if (artist.isNotEmpty() && !title.contains(artist, ignoreCase = true)) {
+                "$artist – $title"
+            } else {
+                title
+            }
+        }
+        val doc = documentTitle?.trim().orEmpty()
+        if (doc.isEmpty()) return null
+        val lower = doc.lowercase(Locale.ROOT)
+        if (lower == "spotify" ||
+            lower.startsWith("spotify –") ||
+            lower.startsWith("spotify -") ||
+            lower.contains("web player")
+        ) {
+            return null
+        }
+        return doc
+    }
+
+    /**
+     * Overrides `<meta name="viewport">` to a 1024 px desktop layout strictly on `open.spotify.com`
+     * (matching Chrome's "Desktop site" toggle) so Spotify never falls back to its mobile "Open in
+     * App" layout in portrait mode, while leaving login pages (`accounts.spotify.com`, Google OAuth)
+     * mobile-sized for comfortable typing.
+     */
+    const val JS_FORCE_DESKTOP_VIEWPORT: String = """
+        (function() {
+          try {
+            var m = document.querySelector('meta[name="viewport"]');
+            if (!m && document.head) {
+              m = document.createElement('meta');
+              m.name = 'viewport';
+              document.head.appendChild(m);
+            }
+            if (m) m.setAttribute('content', 'width=1024');
+          } catch (e) {}
+        })();
+    """
+
+    /**
+     * Idempotent script injected on `https://open.spotify.com` pages to observe playback state
+     * and track metadata via standard W3C MediaSession + HTML5 media elements.
+     * Posts updates to `window.BmwSpotifyBridge.onState(isPlaying, title, artist, docTitle)`
+     * ONLY when values actually change.
+     */
+    const val JS_INSTALL_STATE_OBSERVER: String = """
+        (function() {
+          if (window.__bmwSpotifyObserverInstalled) { return; }
+          window.__bmwSpotifyObserverInstalled = true;
+          var lastSig = '';
+          function detectPlaying() {
+            try {
+              if (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing') {
+                return true;
+              }
+              var els = document.querySelectorAll('audio, video');
+              for (var i = 0; i < els.length; i++) {
+                if (!els[i].paused && !els[i].ended && els[i].readyState > 1) {
+                  return true;
+                }
+              }
+            } catch (e) {}
+            return false;
+          }
+          function reportState() {
+            try {
+              if (!window.$JS_BRIDGE_NAME || !window.$JS_BRIDGE_NAME.onState) return;
+              var playing = detectPlaying();
+              var meta = (navigator.mediaSession && navigator.mediaSession.metadata) ? navigator.mediaSession.metadata : null;
+              var title = (meta && meta.title) ? String(meta.title) : '';
+              var artist = (meta && meta.artist) ? String(meta.artist) : '';
+              var docTitle = document.title ? String(document.title) : '';
+              var sig = (playing ? '1' : '0') + '|' + title + '|' + artist + '|' + docTitle;
+              if (sig !== lastSig) {
+                lastSig = sig;
+                window.$JS_BRIDGE_NAME.onState(playing, title, artist, docTitle);
+              }
+            } catch (e) {}
+          }
+          setInterval(reportState, 900);
+          document.addEventListener('play', reportState, true);
+          document.addEventListener('pause', reportState, true);
+          document.addEventListener('ended', reportState, true);
+          reportState();
+        })();
+    """
+
+    /** Builds a safe, language-independent JS snippet to execute a media command inside Spotify Web Player. */
+    fun jsForMediaCommand(command: MediaCommand): String = when (command) {
+        MediaCommand.PAUSE -> """
+            (function() {
+              try {
+                var isPlaying = (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing');
+                var els = document.querySelectorAll('audio, video');
+                for (var i = 0; i < els.length; i++) {
+                  if (!els[i].paused && !els[i].ended) isPlaying = true;
+                }
+                if (!isPlaying) return;
+                var btn = document.querySelector('[data-testid="control-button-playpause"]');
+                if (btn) {
+                  btn.click();
+                } else {
+                  for (var j = 0; j < els.length; j++) {
+                    if (!els[j].paused) els[j].pause();
+                  }
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+
+        MediaCommand.PLAY -> """
+            (function() {
+              try {
+                var isPlaying = (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing');
+                var els = document.querySelectorAll('audio, video');
+                for (var i = 0; i < els.length; i++) {
+                  if (!els[i].paused && !els[i].ended) isPlaying = true;
+                }
+                if (!isPlaying) {
+                  var btn = document.querySelector('[data-testid="control-button-playpause"]');
+                  if (btn) {
+                    btn.click();
+                  } else if (els.length > 0) {
+                    els[0].play();
+                  }
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+
+        MediaCommand.PLAY_PAUSE -> """
+            (function() {
+              try {
+                var btn = document.querySelector('[data-testid="control-button-playpause"]');
+                if (btn) {
+                  btn.click();
+                  return;
+                }
+                var els = document.querySelectorAll('audio, video');
+                if (els.length > 0) {
+                  if (els[0].paused) els[0].play(); else els[0].pause();
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+
+        MediaCommand.NEXT -> """
+            (function() {
+              try {
+                var btn = document.querySelector('[data-testid="control-button-skip-forward"]');
+                if (btn) btn.click();
+              } catch (e) {}
+            })();
+        """.trimIndent()
+
+        MediaCommand.PREV -> """
+            (function() {
+              try {
+                var btn = document.querySelector('[data-testid="control-button-skip-back"]');
+                if (btn) btn.click();
+              } catch (e) {}
+            })();
+        """.trimIndent()
+    }
+}

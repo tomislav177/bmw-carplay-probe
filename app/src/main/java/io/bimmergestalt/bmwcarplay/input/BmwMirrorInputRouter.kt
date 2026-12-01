@@ -11,6 +11,8 @@ import io.bimmergestalt.bmwcarplay.mirror.CarPlayDockLayout.DockAction
 import io.bimmergestalt.bmwcarplay.mirror.DockAppCatalog
 import io.bimmergestalt.bmwcarplay.mirror.MirrorDisplayConfig
 import io.bimmergestalt.bmwcarplay.mirror.MirrorLayoutMath
+import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerHost
+import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPolicy
 
 /**
  * Routes decoded BMW HID input reports (1:1 Touch, 4-way iDrive Knob + rotary wheel,
@@ -23,6 +25,7 @@ class BmwMirrorInputRouter(
     private val configProvider: () -> MirrorDisplayConfig,
     private val onDockPressedChanged: (DockAction?) -> Unit,
     private val onDockFocusSlotChanged: (Int?) -> Unit,
+    private val spotifyWebHost: SpotifyWebPlayerHost? = null,
 ) {
     private enum class TouchOwner {
         NONE,
@@ -290,11 +293,35 @@ class BmwMirrorInputRouter(
     }
 
     private fun dispatchMediaKey(keyCode: Int, labelHr: String) {
+        val host = spotifyWebHost
+        val webCmd = when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> SpotifyWebPolicy.MediaCommand.PLAY_PAUSE
+            KeyEvent.KEYCODE_MEDIA_PLAY -> SpotifyWebPolicy.MediaCommand.PLAY
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> SpotifyWebPolicy.MediaCommand.PAUSE
+            KeyEvent.KEYCODE_MEDIA_NEXT -> SpotifyWebPolicy.MediaCommand.NEXT
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> SpotifyWebPolicy.MediaCommand.PREV
+            else -> null
+        }
+        val am = context.getSystemService(AudioManager::class.java)
+        val externalMusicActive = am?.isMusicActive == true
+        if (host != null && webCmd != null &&
+            SpotifyWebPolicy.shouldRouteMediaCommandToWebPlayer(
+                webActive = host.isActive,
+                webPlaying = host.isPlaying,
+                webUiVisible = host.isUiVisible,
+                externalMusicActive = externalMusicActive,
+            )
+        ) {
+            if (host.sendMediaCommand(webCmd, labelHr)) {
+                return
+            }
+        }
+
         runCatching {
-            val am = context.getSystemService(AudioManager::class.java) ?: return
+            val audioMgr = am ?: return
             val now = SystemClock.uptimeMillis()
-            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
-            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            audioMgr.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            audioMgr.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
             logger.log("MEDIJ", "✓ $labelHr")
         }.onFailure { e ->
             logger.log("MEDIJ", "✗ Greška media tipke ($labelHr): ${e.message}")

@@ -21,6 +21,7 @@ import io.bimmergestalt.bmwcarplay.mirror.MirrorDisplayConfig
 import io.bimmergestalt.bmwcarplay.mirror.MirrorDockGlRenderer
 import io.bimmergestalt.bmwcarplay.mirror.ScreenCaptureManager
 import io.bimmergestalt.bmwcarplay.net.CarWifiConnector
+import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerHost
 import io.bimmergestalt.bmwcarplay.video.CarPlayVideoSender
 import io.bimmergestalt.bmwcarplay.video.TestPatternRenderer
 import java.io.ByteArrayOutputStream
@@ -178,6 +179,9 @@ class CarPlayRtspSession(
     private var sessionOnAudioStatusChanged: ((String?) -> Unit)? = null
 
     @Volatile
+    private var sessionSpotifyWebHost: SpotifyWebPlayerHost? = null
+
+    @Volatile
     private var activeAudioStreamType: Long? = null
 
     @Volatile
@@ -246,6 +250,7 @@ class CarPlayRtspSession(
         initialMirrorConfig: MirrorDisplayConfig,
         audioEnabled: Boolean,
         mutePhoneSpeaker: Boolean,
+        spotifyWebHost: SpotifyWebPlayerHost? = null,
         onStageUpdate: (detailHr: String) -> Unit,
         onVideoStarted: (display: DisplayNegotiation) -> Unit,
         onAudioStatusChanged: (statusHr: String?) -> Unit,
@@ -260,6 +265,10 @@ class CarPlayRtspSession(
         sessionPrefs = prefs
         sessionScreenCapture = screenCaptureManager
         sessionOnAudioStatusChanged = onAudioStatusChanged
+        sessionSpotifyWebHost = spotifyWebHost
+        spotifyWebHost?.setOnPlaybackStartedListener {
+            attemptUserInitiatedAudioRetake("Spotify Web Player pokrenuo reprodukciju")
+        }
         sessionTakesAudio = audioEnabled && videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR
         audioOwnership = AudioOwnershipStateMachine(carPlayAudioConfigured = sessionTakesAudio)
         audioCtrlExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -548,6 +557,7 @@ class CarPlayRtspSession(
                         configProvider = { glRenderer.currentConfig },
                         onDockPressedChanged = { action -> glRenderer.setDockPressedAction(action) },
                         onDockFocusSlotChanged = { slot -> glRenderer.setDockFocusedSlot(slot) },
+                        spotifyWebHost = spotifyWebHost,
                     )
                     mirrorRendererRef.set(glRenderer)
                     mirrorInputRouterRef.set(inputRouter)
@@ -626,6 +636,8 @@ class CarPlayRtspSession(
         sessionDisplay = null
         sessionScreenCapture = null
         sessionOnAudioStatusChanged = null
+        sessionSpotifyWebHost?.setOnPlaybackStartedListener(null)
+        sessionSpotifyWebHost = null
 
         audioSenderRef.getAndSet(null)?.stop()
         mirrorInputRouterRef.getAndSet(null)?.reset()
@@ -1371,6 +1383,7 @@ class CarPlayRtspSession(
                 }
 
                 AudioOwnershipStateMachine.Action.PausePhoneMediaAndRestoreSpeaker -> {
+                    sessionSpotifyWebHost?.pausePlayback("BMW preuzeo zvuk (FM radio)")
                     audioSenderRef.get()?.onCarTookMainAudio()
                 }
 

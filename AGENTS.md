@@ -72,9 +72,17 @@
      - **4 uzastopna ciklusa CarPlay ↔ BMW FM radio bez ijednog pada** (7 min, `16.062` video okvira, `10.136` audio paketa, `0` UDP/enc gubitaka): `RTSP TEARDOWN type=102 -> 200 OK` (8–15 ms), `/feedback` odmah pada `162 B → 0 B`, `modesChanged [fm-handoff] -> 200 OK`, a povrat preko TuneIn/NewPipe otvara `SETUP [mid-session] -> 200 OK` za ~1,5 s.
      - Potvrđeno da BMW `HU_ENTRYNAV2` ne dopušta istovremenu BT vezu drugog mobitela dok je CarPlay aktivan (šalje `0xAE02`/`0x4159`/`0x4156` i zatvara CarPlay).
      - Potvrđen rad SoundAssistant kombinacije (`utišajMob=false`, Google Karte/Radarbot 100%, NewPipe/TuneIn 0%): `AudioPlaybackCapture` hvata puni signal (`maxPeak=29.280`) za BMW dok navigacija i kamere pričaju na zvučniku mobitela bez eha.
-   - **`v1.0.0` (Produkcija — aktualno)**:
+   - **`v1.0.0` (Produkcija — `main`)**:
      - **OEM redizajn CarPlay Docka (`CarPlayDockRenderer`)** bez promjene `122×480` / `240×480` omjera: uklonjen `Dodir OK`, dodan čist veći sat + vektorska baterija s munjom punjenja `⚡` (upozorenje `⚠ Dodir OFF` samo pri grešci), full-bleed squircle ikone bez dvostrukog okvira, carbon-obsidian gradijent i oštri vektorski Natrag/Početna gumbi.
      - **Automatski 1× tihi oporavak nakon `2,2 s`** ako BMW pošalje rani RTSP `EOF` pri ponovnom spajanju dok je Wi-Fi živ (`ProbeOrchestrator`), te prigušivanje ponavljajućeg `eNOTIFICATION_NO_USER_INPUT` spama u logu (`CarPlayRtspSession`).
+6. **FAZA 5 (`v1.1.0-spotify-web`, grana `feat/spotify-web-player`) — Ugrađeni službeni Spotify Web Player (`WebView` + Widevine EME → CarPlay Audio)**:
+   - **Ključni nalazi živog testiranja na Galaxy S25 (Android 17) + BMW X1 F48**:
+     - Službena Spotify Android aplikacija blokira `AudioPlaybackCapture` (`allowAudioPlaybackCapture="false"`).
+     - Arhivirana grana `feat/spotify-connect` (`v1.1.1-spotify`, MIT Rust `librespot` JNI) uspješno se spaja, ali Spotify poslužitelji trajno odbijaju legacy eSDK v1 `audio_key` (`error audio key 0 1`) za novije račune (potvrđeno 19. 11. 2026., `librespot#1649`).
+     - **Potvrđeno uživo u BMW-u**: službeni `https://open.spotify.com` (Desktop način + službeni Widevine EME DRM) svira na korisnikovom računu i njegov zvuk **prolazi kroz `AudioPlaybackCapture` ravno na BMW zvučnike!**
+   - **Čista Android `WebView` implementacija (`spotifyweb/`)**:
+     - Desktop Linux Chrome User-Agent (bez `; wv` / `Mobile`), striktno odobrenje samo `RESOURCE_PROTECTED_MEDIA_ID` (službeni Widevine EME DRM), blokiranje `spotify:` / `intent:` preusmjeravanja (službeni Spotify app može ostati instaliran i čak daljinski upravljati `Web Player (Chrome)`!).
+     - Pozadinska reprodukcija dok su Google Karte na BMW zaslonu (`SpotifyWebPlayerHost` + `BackgroundAudioWebView` bez curenja Activityja), 1-klik ikona **Spotify Web (BMW zvuk)** u CarPlay Docku (`DockAppCatalog.PACKAGE_SPOTIFY_WEB`), automatska pauza pri BMW FM radiju i automatski povrat zvuka s FM-a pri Playu, pametno usmjeravanje tipki na volanu/Docku te potpuno uništavanje `WebView`-a pri gašenju (0,0% baterije u mirovanju).
 
 ---
 
@@ -82,7 +90,7 @@
 
 ```text
 app/src/main/java/io/bimmergestalt/bmwcarplay/
-├── ProbeApp.kt                       # Globalni disk crash-logger + crash-safe povrat glasnoće + zadane dock ikone (0% u mirovanju)
+├── ProbeApp.kt                       # Globalni disk crash-logger + crash-safe povrat glasnoće + lazy SpotifyWebPlayerHost + zadane dock ikone (0% u mirovanju)
 ├── config/
 │   └── ProbePrefs.kt                 # Postavke (BT MAC, ciljani BMW, izvor slike, raspored, dock L/D, rezanje G/D, 4 dock appa, CarPlay zvuk + utišavanje + FM TEARDOWN handoff, auto-spajanje, MFi, RFCOMM, HomeKit Ed25519)
 ├── diag/
@@ -112,7 +120,7 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │   ├── MirrorLayoutConfig.kt         # MirrorLayoutMode (Smart Crop 122px / 1:1 Fit 240px), DockSide (L/D), MirrorDisplayConfig
 │   ├── MirrorLayoutMath.kt           # Čista Kotlin 0%-distorzija geometrija, OpenGL UV/NDC i točni inverz BMW->Mobitel dodira
 │   ├── CarPlayDockLayout.kt          # Čista Kotlin geometrija i hit-testing za tanki (122px) i širi (240px) OEM dock
-│   ├── DockAppCatalog.kt             # Popis instaliranih aplikacija, pametni S25 prijedlozi, ikone i BAL-sigurno pokretanje
+│   ├── DockAppCatalog.kt             # Popis instaliranih aplikacija + ugrađena Spotify Web (BMW) ikona, pametni S25 prijedlozi i BAL-sigurno pokretanje
 │   ├── CarPlayDockRenderer.kt        # Canvas crtanje tamnog OEM BMW/CarPlay docka (sat, baterija, 4 ikone, fokus, mediji, Natrag/Početna)
 │   ├── ScreenCaptureManager.kt       # Android 14–17 MediaProjection + atomski SurfaceFlinger rebind (280/450ms One UI debounce) + token za AudioPlaybackCapture
 │   └── MirrorDockGlRenderer.kt       # EGL14/GLES20 hardverski kompozitor (OES zrcaljenje + 2D Dock + 60 fps pacing + updateTexImage drain + live reload)
@@ -123,10 +131,14 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │   ├── CarPlayAudioFraming.kt        # Čisti Kotlin ChaCha20-Poly1305 RTP audio okvir + 20B PT=0xD4 AudioSyncPacket + PCM peak metrika
 │   ├── AacLcAudioEncoder.kt          # MediaCodec PCM16-LE -> sirovi 1024-uzorčni AAC-LC okviri (256/192 kbps)
 │   └── CarPlayAudioSender.kt         # AudioPlaybackCapture -> AAC-LC/PCM UDP RTP + phase-locked AudioSync + suspend/reattach transporta + siguran mute/focus/volume guard
+├── spotifyweb/
+│   ├── SpotifyWebPolicy.kt           # Čiste Kotlin politike: Desktop UA, Widevine-only dozvole, blokiranje spotify:/intent:, pametno usmjeravanje tipki i JS naredbe
+│   ├── SpotifyWebPlayerHost.kt       # Lazy singleton WebView host s pozadinskom reprodukcijom (dok su Karte na ekranu) i 0% u mirovanju (shutdown)
+│   └── SpotifyWebPlayerActivity.kt   # Tamni full-screen player s kompaktnom BMW gornjom trakom (Natrag, Osvježi, Pozadina, Ugasi)
 ├── input/
 │   ├── TouchGestureEngine.kt         # Čista Kotlin state-mašina za streaming continueStroke (tap, live drag, long-press, double-tap, watchdog)
 │   ├── BmwTouchAccessibilityService.kt # AccessibilityService (canPerformGestures, BAL-sigurno pokretanje appova, pasivno praćenje aktivne app)
-│   └── BmwMirrorInputRouter.kt       # Usmjeravanje BMW dodira, iDrive kotačića/tipki i tipki volana na Dock i zrcaljene aplikacije
+│   └── BmwMirrorInputRouter.kt       # Usmjeravanje BMW dodira, iDrive kotačića/tipki i tipki volana na Dock, Spotify Web i zrcaljene aplikacije
 ├── airplay/
 │   ├── BinaryPlist.kt                # Čisti Kotlin bplist00 enkoder/parser (unsigned portovi, root na offsetu 8)
 │   ├── AirPlayFeatures.kt            # Parsiranje 64-bitnog features polja i detekcija bita 38 (HK_PAIRING)
@@ -155,7 +167,7 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 ├── service/
 │   └── ProbeForegroundService.kt     # ForegroundService (connectedDevice|mediaProjection), PARTIAL_WAKE_LOCK, gumb Zaustavi
 └── ui/
-    └── MainActivity.kt               # Material 3 sučelje na hrvatskom, klizači rezanja, 4 dock ikone, CarPlay zvuk, Pristupačnost, live log
+    └── MainActivity.kt               # Material 3 sučelje na hrvatskom, klizači rezanja, 4 dock ikone, CarPlay zvuk, Spotify Web Player, Pristupačnost, live log
 ```
 
 ---

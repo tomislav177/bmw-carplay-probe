@@ -60,6 +60,8 @@ import io.bimmergestalt.bmwcarplay.mirror.MirrorLayoutMode
 import io.bimmergestalt.bmwcarplay.mirror.ScreenCaptureManager
 import io.bimmergestalt.bmwcarplay.service.ProbeForegroundService
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState
+import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerActivity
+import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
@@ -221,6 +223,13 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         app.orchestrator.setActivityForeground(false)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && !app.orchestrator.state.value.isRunning) {
+            app.spotifyWebHost.shutdown("zatvaranje aplikacije")
+        }
+        super.onDestroy()
     }
 
     private fun setupLogAutoFollow() {
@@ -391,6 +400,27 @@ class MainActivity : AppCompatActivity() {
         binding.switchMutePhoneAudio.setOnCheckedChangeListener { _, checked ->
             app.prefs.mutePhoneSpeakerDuringAudio = checked
             app.orchestrator.notifyMutePhoneSpeakerChanged(checked)
+        }
+
+        // 7b. Embedded Official Spotify Web Player buttons (Widevine EME DRM -> CarPlay Audio)
+        binding.btnOpenSpotifyWeb.setOnClickListener {
+            startActivity(Intent(this, SpotifyWebPlayerActivity::class.java))
+        }
+        binding.btnStopSpotifyWeb.setOnClickListener {
+            app.spotifyWebHost.shutdown("korisnik zaustavio player")
+            Toast.makeText(this, "Spotify Web Player zaustavljen", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnLogoutSpotifyWeb.setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.dialog_spotify_logout_title)
+                .setMessage(R.string.dialog_spotify_logout_msg)
+                .setPositiveButton(R.string.btn_spotify_logout) { _, _ ->
+                    app.spotifyWebHost.clearLoginSession {
+                        Toast.makeText(this, "Spotify Web sesija je odjavljena", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show()
         }
 
         // 8. Auto-connect on app open switch
@@ -874,6 +904,9 @@ class MainActivity : AppCompatActivity() {
                     app.orchestrator.state.collect { renderState(it) }
                 }
                 launch {
+                    app.spotifyWebHost.state.collect { renderSpotifyWebState(it) }
+                }
+                launch {
                     combine(
                         BmwTouchAccessibilityService.isActive,
                         BmwTouchAccessibilityService.canPerformGestures,
@@ -913,6 +946,24 @@ class MainActivity : AppCompatActivity() {
                         delay(LOG_UI_THROTTLE_MS)
                     }
                 }
+            }
+        }
+    }
+
+    private fun renderSpotifyWebState(st: SpotifyWebPlayerHost.SpotifyWebState) {
+        binding.btnStopSpotifyWeb.isEnabled = st.isActive
+        binding.txtSpotifyWebStatus.text = when {
+            !st.isActive -> getString(R.string.spotify_web_status_idle)
+            st.isPlaying -> {
+                val track = st.trackTitle?.takeIf { it.isNotBlank() } ?: "Spotify Web"
+                "▶ Svira u pozadini: $track (Widevine DRM OK)"
+            }
+            st.isLoading -> "Učitavam open.spotify.com (${st.progressPercent} %)..."
+            !st.errorMessageHr.isNullOrBlank() -> "⚠ ${st.errorMessageHr}"
+            else -> {
+                val trackPart = st.trackTitle?.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
+                val drmPart = if (st.widevineGranted) " · Widevine OK" else ""
+                "⏸ Aktivan u pozadini$trackPart$drmPart (dostupan i kao Web Player u Spotify appu)"
             }
         }
     }

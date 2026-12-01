@@ -667,7 +667,7 @@ class CarPlayAudioSender(
                 when (drmSilenceDetector.onCaptureSample(nowMs, activeMediaPlayerPresent.get(), peak)) {
                     DrmSilenceDetector.Event.DRM_SILENCE_DETECTED -> {
                         val warnMsg =
-                            "Aktivna aplikacija blokira snimanje zvuka (DRM, npr. Spotify) — Android bez root-a ne dopušta slanje tog zvuka u BMW."
+                            "Službena Spotify aplikacija blokira snimanje zvuka (DRM) — za zvuk u BMW-u otvori ugrađeni Spotify Web Player (ili ikonu Spotify Web u Docku)."
                         logger.log("AUDIO", "⚠ $warnMsg")
                         onDrmSilenceWarning?.invoke(warnMsg)
                     }

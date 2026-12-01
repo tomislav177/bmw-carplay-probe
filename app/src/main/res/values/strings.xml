@@ -34,7 +34,21 @@
     <string name="accessibility_restricted_tip">Samsung Android 13–17: ako je prekidač siv, prvo klikni Info → ⋮ (gore desno) → Dopusti ograničene postavke.</string>
     <string name="switch_carplay_audio">Zvuk aplikacija na BMW zvučnike (CarPlay Wi-Fi)</string>
     <string name="switch_mute_phone_audio">Utišaj zvučnik mobitela dok svira u BMW-u</string>
-    <string name="audio_capture_hint">Glazba/radio (TuneIn, NewPipe, YouTube) idu na BMW zvučnike bez eha. Kad na BMW-u prebaciš na FM radio, aplikacija pauzira glazbu i vraća glasnoću mobitela za Google Karte. Spotify DRM blokira hvatanje zvuka na Androidu bez root-a.</string>
+    <string name="audio_capture_hint">Glazba/radio (TuneIn, NewPipe, YouTube i ugrađeni Spotify Web Player) idu na BMW zvučnike bez eha. Kad na BMW-u prebaciš na FM radio, aplikacija pauzira glazbu i vraća glasnoću mobitela za Google Karte.</string>
+    <string name="spotify_web_box_title">Spotify Web Player (BMW zvuk bez DRM blokade)</string>
+    <string name="spotify_web_status_idle">Prijavi se jednom — službeni Spotify app može ostati instaliran, a glazba svira u pozadini dok koristiš Google Karte.</string>
+    <string name="spotify_web_activity_title">Spotify Web (BMW)</string>
+    <string name="btn_spotify_open">Otvori Spotify Web Player</string>
+    <string name="btn_spotify_stop">Zaustavi player</string>
+    <string name="btn_spotify_logout">Odjavi sesiju</string>
+    <string name="btn_spotify_keep_background">Pozadina</string>
+    <string name="btn_spotify_shutdown">Ugasi</string>
+    <string name="symbol_spotify_back">◀</string>
+    <string name="symbol_spotify_reload">↻</string>
+    <string name="cd_spotify_back">Natrag</string>
+    <string name="cd_spotify_reload">Osvježi stranicu</string>
+    <string name="dialog_spotify_logout_title">Odjava Spotify Web sesije</string>
+    <string name="dialog_spotify_logout_msg">Želiš li ugasiti player i obrisati spremljenu Spotify prijavu (kolačiće)?</string>
     <string name="switch_auto_connect">Automatski spoji pri otvaranju (1 klik / Samsung Rutine)</string>
 
     <!-- Settings card -->

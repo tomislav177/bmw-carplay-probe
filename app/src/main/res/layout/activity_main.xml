@@ -395,6 +395,71 @@
                                 android:textSize="12sp"
                                 android:textStyle="bold"
                                 android:visibility="gone" />
+
+                            <!-- Embedded Official Spotify Web Player (Widevine EME DRM -> CarPlay Audio) -->
+                            <LinearLayout
+                                android:id="@+id/layoutSpotifyWebBox"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:background="@color/status_success_bg"
+                                android:orientation="vertical"
+                                android:padding="10dp">
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:text="@string/spotify_web_box_title"
+                                    android:textColor="@color/status_success"
+                                    android:textSize="13sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:id="@+id/txtSpotifyWebStatus"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="3dp"
+                                    android:text="@string/spotify_web_status_idle"
+                                    android:textColor="#134E27"
+                                    android:textSize="11sp" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btnOpenSpotifyWeb"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="8dp"
+                                    android:text="@string/btn_spotify_open"
+                                    android:textSize="13sp"
+                                    app:backgroundTint="@color/status_success"
+                                    app:cornerRadius="10dp" />
+
+                                <LinearLayout
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="4dp"
+                                    android:orientation="horizontal">
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btnStopSpotifyWeb"
+                                        style="@style/Widget.Material3.Button.OutlinedButton"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginEnd="6dp"
+                                        android:layout_weight="1"
+                                        android:enabled="false"
+                                        android:text="@string/btn_spotify_stop"
+                                        android:textSize="12sp" />
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btnLogoutSpotifyWeb"
+                                        style="@style/Widget.Material3.Button.TextButton"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:text="@string/btn_spotify_logout"
+                                        android:textSize="12sp" />
+                                </LinearLayout>
+                            </LinearLayout>
                         </LinearLayout>
 
                         <com.google.android.material.materialswitch.MaterialSwitch

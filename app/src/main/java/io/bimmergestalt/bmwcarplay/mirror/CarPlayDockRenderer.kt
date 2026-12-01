@@ -228,7 +228,12 @@ class CarPlayDockRenderer(
             when (val act = btn.action) {
                 is DockAction.LaunchApp -> {
                     val slot = slots.getOrNull(act.slotIndex)
-                    val isActive = !slot?.packageName.isNullOrBlank() && slot?.packageName == activeForegroundPackage
+                    val pkg = slot?.packageName
+                    val isActive = !pkg.isNullOrBlank() && (
+                        pkg == activeForegroundPackage ||
+                            (pkg == DockAppCatalog.PACKAGE_SPOTIFY_WEB &&
+                                io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerActivity.isForeground.get())
+                        )
                     val isFocused = focusedSlotIndex == act.slotIndex
                     drawAppTile(
                         canvas = canvas,
