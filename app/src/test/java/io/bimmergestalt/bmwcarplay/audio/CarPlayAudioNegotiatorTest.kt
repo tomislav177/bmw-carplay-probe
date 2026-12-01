@@ -159,4 +159,41 @@ class CarPlayAudioNegotiatorTest {
     fun rejectsNonPositiveStreamTypeInTeardown() {
         CarPlayAudioNegotiator.buildTeardownRequestBody(streamType = 0L)
     }
+
+    @Test
+    fun includesLocalControlPortInSetupWhenProvidedAndFormatsFeedbackBplist() {
+        assertEquals(220, CarPlayAudioNegotiator.MIN_WIRELESS_BUFFER_LATENCY_MS)
+        val candidate = CarPlayAudioNegotiator.AudioStreamCandidate(
+            streamType = 102L,
+            audioType = "media",
+            codec = CarPlayAudioNegotiator.Codec.AAC_LC,
+            audioFormatBit = CarPlayAudioNegotiator.FORMAT_AAC_LC_48K_STEREO,
+            sampleRate = 48_000,
+            channels = 2,
+            samplesPerFrame = 1024,
+            latencyMs = 220,
+        )
+        val bytes = CarPlayAudioNegotiator.buildSetupRequestBody(
+            candidate = candidate,
+            streamConnectionId = 777L,
+            includeCodecFields = false,
+            localControlPort = 49152,
+        )
+        val map = BinaryPlist.parse(bytes) as Map<*, *>
+        val stream = (map["streams"] as List<*>)[0] as Map<*, *>
+        assertEquals(49152L, stream["controlPort"])
+        assertEquals(220L, stream["audioLatencyMs"])
+
+        val feedbackBody = BinaryPlist.encode(
+            mapOf(
+                "streams" to listOf(
+                    mapOf("type" to 102L, "sampleTime" to 48000L, "sr" to 48000L),
+                ),
+            ),
+        )
+        val summary = CarPlayAudioNegotiator.formatFeedbackSummary(feedbackBody)
+        assertNotNull(summary)
+        assertEquals("streams=[{type=102,sampleTime=48000,sr=48000}]", summary)
+        assertNull(CarPlayAudioNegotiator.formatFeedbackSummary(ByteArray(0)))
+    }
 }

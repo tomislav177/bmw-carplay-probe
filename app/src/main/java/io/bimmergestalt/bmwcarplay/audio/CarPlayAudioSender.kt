@@ -24,37 +24,30 @@ import androidx.core.content.ContextCompat
 import io.bimmergestalt.bmwcarplay.airplay.rtsp.TimingServer
 import io.bimmergestalt.bmwcarplay.config.ProbePrefs
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
+import io.bimmergestalt.bmwcarplay.diag.HexDump
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.PortUnreachableException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
 
 /**
  * CarPlay Realtime Audio sender (`Phone → BMW`) over `carNetwork` UDP RTP + ChaCha20-Poly1305.
  *
- * Captures internal media audio (TuneIn, NewPipe, YouTube, podcasts, etc.) using Android's
- * `AudioPlaybackCapture` API (`USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`) on the active
+ * Captures internal media audio (TuneIn, Spotify Web, NewPipe, YouTube, podcasts, etc.) using
+ * Android's `AudioPlaybackCapture` API (`USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`) on the active
  * [MediaProjection] token, encodes to raw AAC-LC (`type=102`, 1024 samples/frame — verified for
- * BMW `HU_ENTRYNAV2`) or streams raw PCM16-LE (`type=100`, 352 samples/frame), and sends
- * phase-locked 20-byte `PT=0xD4` [CarPlayAudioFraming] sync packets anchored to the exact packet
- * emission `System.nanoTime()` matching [TimingServer].
- *
- * v0.6.0 Audio Safety & Ownership Controls:
- * - Clean phone speaker muting using `ADJUST_MUTE` (with index-0 fallback) and synchronous
- *   disk persistence so the phone never gets stuck muted after a crash, disconnect, or update.
- * - Live toggling of phone speaker muting mid-session.
- * - Ownership-aware FM/DAB handoff: when BMW takes `mainAudio` (`transferType=1`), pauses phone
- *   media (`AUDIOFOCUS_GAIN` + `KEYCODE_MEDIA_PAUSE`) before restoring phone speaker volume,
- *   and detects user-initiated resume via permanent `AUDIOFOCUS_LOSS` + active media confirmation.
- * - Temporary phone speaker unmute for `USAGE_ASSISTANT` (Google Assistant / Bixby) since
- *   assistant audio cannot be captured and shares the media volume group.
- * - Volume-key guard: 1st press re-mutes with a reminder toast; 2nd press within 3 s unlocks
- *   the phone speaker for the rest of the session.
- * - DRM silence detection via [DrmSilenceDetector] (warns when Spotify/Netflix blocks capture).
+ * BMW `HU_ENTRYNAV2`) or streams raw PCM16-LE (`type=100`, 352 samples/frame), paces UDP emission
+ * on a dedicated monotonic [AudioPacerPolicy] thread, caches the last 512 packets in
+ * [RtpResendRingBuffer] to answer BMW RTCP `0xD5`/`0xD6` retransmit requests on `localControlPort`,
+ * and applies transparent headroom-aware makeup gain ([SpotifyAudioLeveler]) strictly when the
+ * embedded Spotify Web Player is active.
  */
 class CarPlayAudioSender(
     private val context: Context,
@@ -67,6 +60,8 @@ class CarPlayAudioSender(
     initialStreamKey: ByteArray,
     mutePhoneSpeaker: Boolean,
     private val logger: DiagnosticLogger,
+    initialLocalControlSocket: DatagramSocket? = null,
+    private val isSpotifyWebPlayingProvider: () -> Boolean = { false },
     private val onStatsUpdate: ((packetsSent: Long, nonSilentPackets: Long, peak: Int) -> Unit)? = null,
     private val onDrmSilenceWarning: ((warningHr: String?) -> Unit)? = null,
     private val onUserMediaPlaybackRequested: (() -> Unit)? = null,
@@ -178,6 +173,7 @@ class CarPlayAudioSender(
     private val assistantLogCount = AtomicInteger(0)
 
     private val drmSilenceDetector = DrmSilenceDetector()
+    private val spotifyLeveler = SpotifyAudioLeveler()
 
     @Volatile
     private var rtpSequence = 0
@@ -201,6 +197,9 @@ class CarPlayAudioSender(
     private var syncSocket: DatagramSocket? = null
 
     @Volatile
+    private var localControlSocket: DatagramSocket? = initialLocalControlSocket
+
+    @Volatile
     private var audioRecord: AudioRecord? = null
 
     @Volatile
@@ -208,6 +207,15 @@ class CarPlayAudioSender(
 
     @Volatile
     private var captureThread: Thread? = null
+
+    @Volatile
+    private var pacerThread: Thread? = null
+
+    @Volatile
+    private var rtcpThread: Thread? = null
+
+    @Volatile
+    private var activeSnapshot: TransportSnapshot? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingAssistantRemute: Runnable? = null
@@ -282,6 +290,12 @@ class CarPlayAudioSender(
      */
     fun setRtpPaused(paused: Boolean, reason: String) {
         val prev = rtpPaused.getAndSet(paused)
+        activeSnapshot?.let { snap ->
+            synchronized(snap.pacerQueueLock) {
+                if (paused) snap.pacerQueue.clear()
+                snap.pacerQueueLock.notifyAll()
+            }
+        }
         if (prev != paused) {
             if (!paused) {
                 markerPending.set(true)
@@ -376,19 +390,34 @@ class CarPlayAudioSender(
         }
     }
 
-    private data class TransportSnapshot(
+    private class TransportSnapshot(
         val generation: Int,
         val recorder: AudioRecord,
         val encoder: AacLcAudioEncoder?,
         val dataSock: DatagramSocket,
         val syncSock: DatagramSocket?,
+        val localControlSock: DatagramSocket?,
         val candidate: CarPlayAudioNegotiator.AudioStreamCandidate,
         val streamKey: ByteArray,
         val dataPort: Int,
         val controlPort: Int,
         val syncIntervalPackets: Long,
         val framePcmBytes: Int,
-    )
+    ) {
+        val dataSendLock = Any()
+        val pacerQueueLock = Object()
+        val pacerQueue = ArrayDeque<ByteArray>(AudioPacerPolicy.MAX_QUEUE_FRAMES + 2)
+        val resendBuffer = RtpResendRingBuffer()
+        val syncUnreachable = AtomicBoolean(false)
+        val streamPackets = AtomicLong(0L)
+        val streamSyncs = AtomicLong(0L)
+        val windowPacketsSent = AtomicLong(0L)
+        val maxSendGapMs = AtomicLong(0L)
+        val pacerOverflows = AtomicLong(0L)
+        val retransmitRequests = AtomicLong(0L)
+        val retransmitHits = AtomicLong(0L)
+        val retransmitMisses = AtomicLong(0L)
+    }
 
     /**
      * Starts capturing internal Android playback audio and streaming to BMW.
@@ -414,6 +443,7 @@ class CarPlayAudioSender(
         assistantLogCount.set(0)
         cancelPendingFocusRearm()
         drmSilenceDetector.reset()
+        spotifyLeveler.reset()
 
         val started = synchronized(transportLock) {
             startTransportLocked(mediaProjection, startPaused = false)
@@ -430,7 +460,15 @@ class CarPlayAudioSender(
             if (userMuteEnabled.get()) {
                 mutePhoneMediaSpeakerLocked(initial = true)
             } else {
-                logger.log("AUDIO", "Zvučnik mobitela nije utišan (korisnička postavka)")
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val volInfo = if (am != null) {
+                    val v = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    val maxV = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    ", STREAM_MUSIC=$v/$maxV muted=${am.isStreamMute(AudioManager.STREAM_MUSIC)}"
+                } else {
+                    ""
+                }
+                logger.log("AUDIO", "Zvučnik mobitela nije utišan (korisnička postavka$volInfo)")
             }
         }
         return true
@@ -438,18 +476,24 @@ class CarPlayAudioSender(
 
     /**
      * Cleanly suspends ONLY the local audio capture + UDP transport (`AudioRecord`,
-     * `AacLcAudioEncoder`, UDP data/sync sockets) right before sending RTSP `TEARDOWN` for the
+     * `AacLcAudioEncoder`, UDP data/sync/RTCP sockets) right before sending RTSP `TEARDOWN` for the
      * audio stream when BMW takes `mainAudio` (e.g. FM radio preset 1–8).
      *
      * Keeps session-level watchers (`AudioPlaybackCallback`, `pauseFocusListener`, volume guard)
-     * alive so starting TuneIn/SmartTube later can automatically re-open a fresh audio stream.
+     * alive so starting TuneIn/Spotify Web later can automatically re-open a fresh audio stream.
      */
     fun suspendTransportForCarTake(reason: String) {
         rtpPaused.set(true)
         drmSilenceDetector.reset()
+        spotifyLeveler.reset()
         onDrmSilenceWarning?.invoke(null)
         synchronized(transportLock) {
-            if (!transportRunning.get() && audioRecord == null && dataSocket == null && syncSocket == null) {
+            if (!transportRunning.get() &&
+                audioRecord == null &&
+                dataSocket == null &&
+                syncSocket == null &&
+                localControlSocket == null
+            ) {
                 return
             }
             val encDrops = stopTransportLocked()
@@ -462,8 +506,9 @@ class CarPlayAudioSender(
 
     /**
      * Re-attaches a freshly negotiated mid-session CarPlay audio stream (new UDP `dataPort`,
-     * `controlPort`, `connId`-derived ChaCha20 key, and `AudioRecord` / encoder) while the video
-     * session remains uninterrupted. Resets RTP sequence, timestamp, sync state, and ChaCha20 nonce.
+     * `controlPort`, `localControlSocket`, `connId`-derived ChaCha20 key, and `AudioRecord` /
+     * encoder) while the video session remains uninterrupted. Resets RTP sequence, timestamp, sync
+     * state, resend cache, and ChaCha20 nonce.
      */
     @SuppressLint("MissingPermission")
     fun reattachTransportAndStart(
@@ -472,15 +517,20 @@ class CarPlayAudioSender(
         newDataPort: Int,
         newControlPort: Int,
         newStreamKey: ByteArray,
+        newLocalControlSocket: DatagramSocket? = null,
         startPaused: Boolean = false,
     ): Boolean {
-        if (!running.get()) return false
+        if (!running.get()) {
+            runCatching { newLocalControlSocket?.close() }
+            return false
+        }
         return synchronized(transportLock) {
             stopTransportLocked()
             candidate = newCandidate
             dataPort = newDataPort
             controlPort = newControlPort
             streamKey = newStreamKey.copyOf()
+            localControlSocket = newLocalControlSocket
             syncIntervalPackets = computeSyncIntervalPackets(newCandidate)
             synchronized(sendLock) {
                 rtpSequence = 0
@@ -491,6 +541,7 @@ class CarPlayAudioSender(
                 markerPending.set(true)
             }
             drmSilenceDetector.reset()
+            spotifyLeveler.reset()
             onDrmSilenceWarning?.invoke(null)
             startTransportLocked(mediaProjection, startPaused = startPaused)
         }
@@ -504,6 +555,7 @@ class CarPlayAudioSender(
         val localCandidate = candidate
         val localDataPort = dataPort
         val localControlPort = controlPort
+        val localCtrlSock = localControlSocket
         val localKey = streamKey.copyOf()
         val localSyncInterval = syncIntervalPackets
         val framePcmBytes = localCandidate.samplesPerFrame * localCandidate.channels * 2
@@ -577,6 +629,7 @@ class CarPlayAudioSender(
                 encoder = localEncoder,
                 dataSock = localDataSock,
                 syncSock = localSyncSock,
+                localControlSock = localCtrlSock,
                 candidate = localCandidate,
                 streamKey = localKey,
                 dataPort = localDataPort,
@@ -584,20 +637,34 @@ class CarPlayAudioSender(
                 syncIntervalPackets = localSyncInterval,
                 framePcmBytes = framePcmBytes,
             )
+            activeSnapshot = snapshot
 
+            val localCtrlInfo = localCtrlSock?.takeIf { !it.isClosed }?.let {
+                "RTCP retransmit :${it.localPort} (512-pak. cache)"
+            } ?: "bez lokalnog RTCP porta"
             logger.log(
                 "AUDIO",
                 "✓ CarPlay audio ${if (gen == 1) "pokrenut" else "ponovno pokrenut (tok #$gen)"}: ${localCandidate.summary} → ${host.hostAddress}:$localDataPort" +
-                    (if (localControlPort > 0) " (phase-locked sync svaka $localSyncInterval pak., controlPort=$localControlPort)" else " (bez controlPort)") +
+                    " | pacer=${AudioPacerPolicy.PREFILL_FRAMES}-okvirni buffer | $localCtrlInfo" +
+                    (if (localControlPort > 0) " | carCtrlPort=$localControlPort" else "") +
                     (if (startPaused) " [pauziran zbog BMW borrow]" else "") +
                     " | AudioPlaybackCapture=[MEDIA, GAME, UNKNOWN]",
             )
 
-            val thread = Thread({ captureLoop(snapshot) }, "carplay-audio-capture-$gen").apply {
+            pacerThread = Thread({ pacerLoop(snapshot) }, "carplay-audio-pacer-$gen").apply {
                 isDaemon = true
                 start()
             }
-            captureThread = thread
+            if (localCtrlSock != null && !localCtrlSock.isClosed) {
+                rtcpThread = Thread({ rtcpReceiveLoop(snapshot, localCtrlSock) }, "carplay-audio-rtcp-$gen").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+            captureThread = Thread({ captureLoop(snapshot) }, "carplay-audio-capture-$gen").apply {
+                isDaemon = true
+                start()
+            }
             return true
         } catch (e: SecurityException) {
             logger.log("AUDIO", "✗ Nedostaje dozvola RECORD_AUDIO za hvatanje zvuka aplikacija: ${e.message}")
@@ -611,6 +678,8 @@ class CarPlayAudioSender(
     }
 
     private fun stopTransportLocked(): Long {
+        val prevSnapshot = activeSnapshot
+        activeSnapshot = null
         val prevRecorder = audioRecord
         audioRecord = null
         val prevEncoder = aacEncoder
@@ -619,18 +688,35 @@ class CarPlayAudioSender(
         dataSocket = null
         val prevSyncSock = syncSocket
         syncSocket = null
-        val prevThread = captureThread
+        val prevLocalCtrlSock = localControlSocket
+        localControlSocket = null
+        val prevCapture = captureThread
         captureThread = null
+        val prevPacer = pacerThread
+        pacerThread = null
+        val prevRtcp = rtcpThread
+        rtcpThread = null
 
         transportRunning.set(false)
-        // Stop AudioRecord first so any blocked READ_BLOCKING call unblocks cleanly before release
+        // Stop AudioRecord and sockets first so any blocked I/O unblocks cleanly before join/release
         runCatching { prevRecorder?.stop() }
         runCatching { prevDataSock?.close() }
         runCatching { prevSyncSock?.close() }
+        runCatching { prevLocalCtrlSock?.close() }
+        prevSnapshot?.let { snap ->
+            synchronized(snap.pacerQueueLock) {
+                snap.pacerQueue.clear()
+                snap.pacerQueueLock.notifyAll()
+            }
+            snap.resendBuffer.clear()
+        }
 
-        if (prevThread != null && prevThread !== Thread.currentThread()) {
-            prevThread.interrupt()
-            runCatching { prevThread.join(TRANSPORT_JOIN_TIMEOUT_MS) }
+        val current = Thread.currentThread()
+        for (t in listOfNotNull(prevCapture, prevPacer, prevRtcp)) {
+            if (t !== current) {
+                t.interrupt()
+                runCatching { t.join(TRANSPORT_JOIN_TIMEOUT_MS) }
+            }
         }
 
         val encDrops = prevEncoder?.totalDroppedInputFrames ?: 0L
@@ -715,11 +801,10 @@ class CarPlayAudioSender(
         val pcmBuf = ByteArray(ctx.framePcmBytes)
         var firstSignalLogged = false
         var lastHealthAtMs = SystemClock.uptimeMillis()
-        var windowPackets = 0L
         var windowSignal = 0L
-        var windowMaxPeak = 0
-        val streamPackets = AtomicLong(0L)
-        val streamSyncs = AtomicLong(0L)
+        var windowMaxRawPeak = 0
+        var windowMaxOutPeak = 0
+        var windowMaxGain = 1.0f
 
         try {
             ctx.recorder.startRecording()
@@ -738,11 +823,22 @@ class CarPlayAudioSender(
                 }
                 if (!isSnapshotActive(ctx) || filled < ctx.framePcmBytes) break
 
-                val peak = CarPlayAudioFraming.computePeakPcm16(pcmBuf, ctx.framePcmBytes)
-                if (peak > windowMaxPeak) windowMaxPeak = peak
-                recentPeak.set(peak)
+                val rawPeak = CarPlayAudioFraming.computePeakPcm16(pcmBuf, ctx.framePcmBytes)
+                if (rawPeak > windowMaxRawPeak) windowMaxRawPeak = rawPeak
 
-                val hasSignal = peak > DrmSilenceDetector.DEFAULT_SIGNAL_PEAK_THRESHOLD
+                val spotifyActive = isSpotifyWebPlayingProvider()
+                val outPeak = spotifyLeveler.processFrameInPlace(
+                    pcmBytes = pcmBuf,
+                    length = ctx.framePcmBytes,
+                    rawPeak = rawPeak,
+                    spotifyWebActive = spotifyActive,
+                )
+                if (outPeak > windowMaxOutPeak) windowMaxOutPeak = outPeak
+                val g = spotifyLeveler.currentGain
+                if (g > windowMaxGain) windowMaxGain = g
+                recentPeak.set(outPeak)
+
+                val hasSignal = rawPeak > DrmSilenceDetector.DEFAULT_SIGNAL_PEAK_THRESHOLD
                 if (hasSignal) {
                     nonSilentPackets.incrementAndGet()
                     windowSignal++
@@ -750,7 +846,7 @@ class CarPlayAudioSender(
                         firstSignalLogged = true
                         logger.log(
                             "AUDIO",
-                            "✓ Detektiran stvarni zvuk aplikacije (tok #${ctx.generation}, peak=$peak/32768) — šaljem na BMW zvučnike!",
+                            "✓ Detektiran stvarni zvuk aplikacije (tok #${ctx.generation}, peak=$outPeak/32768) — šaljem na BMW zvučnike!",
                         )
                     }
                 }
@@ -761,7 +857,7 @@ class CarPlayAudioSender(
                     continue
                 }
 
-                when (drmSilenceDetector.onCaptureSample(nowMs, activeMediaPlayerPresent.get(), peak)) {
+                when (drmSilenceDetector.onCaptureSample(nowMs, activeMediaPlayerPresent.get(), rawPeak)) {
                     DrmSilenceDetector.Event.DRM_SILENCE_DETECTED -> {
                         val warnMsg =
                             "Službena Spotify aplikacija blokira snimanje zvuka (DRM) — za zvuk u BMW-u otvori ugrađeni Spotify Web Player (ili ikonu Spotify Web u Docku)."
@@ -781,15 +877,13 @@ class CarPlayAudioSender(
                     CarPlayAudioNegotiator.Codec.AAC_LC -> {
                         ctx.encoder?.encodeFrame(pcmBuf, ctx.framePcmBytes) { aacFrame ->
                             if (isSnapshotActive(ctx)) {
-                                emitRtpPayload(ctx, aacFrame, streamPackets, streamSyncs)
-                                windowPackets++
+                                enqueuePacedFrame(ctx, aacFrame)
                             }
                         }
                     }
 
                     CarPlayAudioNegotiator.Codec.PCM -> {
-                        emitRtpPayload(ctx, pcmBuf, streamPackets, streamSyncs)
-                        windowPackets++
+                        enqueuePacedFrame(ctx, pcmBuf.copyOf(ctx.framePcmBytes))
                     }
                 }
 
@@ -797,15 +891,29 @@ class CarPlayAudioSender(
                     val total = packetsSent.get()
                     val sigTotal = nonSilentPackets.get()
                     val encDrops = ctx.encoder?.totalDroppedInputFrames ?: 0L
+                    val winPkts = ctx.windowPacketsSent.getAndSet(0L)
+                    val maxGap = ctx.maxSendGapMs.getAndSet(0L)
+                    val qOver = ctx.pacerOverflows.get()
+                    val retReqs = ctx.retransmitRequests.get()
+                    val retHits = ctx.retransmitHits.get()
+                    val gainPart = if (windowMaxGain > 1.02f) {
+                        val gText = String.format(Locale.US, "%.2fx", windowMaxGain)
+                        ", rawPeak=$windowMaxRawPeak, gain=$gText"
+                    } else {
+                        ""
+                    }
                     logger.log(
                         "AUDIO",
-                        "Statistika zvuka (15s, tok #${ctx.generation}): +$windowPackets paketa (sa zvukom=$windowSignal, maxPeak=$windowMaxPeak) | " +
+                        "Statistika zvuka (15s, tok #${ctx.generation}): +$winPkts paketa " +
+                            "(sa zvukom=$windowSignal, maxPeak=$windowMaxOutPeak$gainPart) | " +
+                            "maxGap=${maxGap}ms, retrans=$retHits/$retReqs, qOver=$qOver | " +
                             "ukupno=$total, sync=${syncPacketsSent.get()}, UDP odbac=${udpDrops.get()}, encOdbac=$encDrops",
                     )
-                    onStatsUpdate?.invoke(total, sigTotal, windowMaxPeak)
-                    windowPackets = 0L
+                    onStatsUpdate?.invoke(total, sigTotal, windowMaxOutPeak)
                     windowSignal = 0L
-                    windowMaxPeak = 0
+                    windowMaxRawPeak = 0
+                    windowMaxOutPeak = 0
+                    windowMaxGain = 1.0f
                     lastHealthAtMs = nowMs
                 }
             }
@@ -818,11 +926,177 @@ class CarPlayAudioSender(
         }
     }
 
+    private fun enqueuePacedFrame(ctx: TransportSnapshot, encodedFrame: ByteArray) {
+        synchronized(ctx.pacerQueueLock) {
+            while (ctx.pacerQueue.size >= AudioPacerPolicy.MAX_QUEUE_FRAMES) {
+                ctx.pacerQueue.removeFirst()
+                ctx.pacerOverflows.incrementAndGet()
+            }
+            ctx.pacerQueue.addLast(encodedFrame)
+            ctx.pacerQueueLock.notify()
+        }
+    }
+
+    /**
+     * Dedicated monotonic wall-clock pacer thread (`THREAD_PRIORITY_URGENT_AUDIO`).
+     * Smooths AudioFlinger 20 ms (`960`-sample) vs AAC-LC 21.33 ms (`1024`-sample) beat jitter and
+     * MediaCodec output bursts into steady UDP intervals on BMW's 2.4 GHz Wi-Fi.
+     */
+    private fun pacerLoop(ctx: TransportSnapshot) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+        val nominalNs = AudioPacerPolicy.nominalIntervalNs(
+            sampleRate = ctx.candidate.sampleRate,
+            samplesPerFrame = ctx.candidate.samplesPerFrame,
+        )
+        var prefilled = false
+        var nextDeadlineNs = 0L
+        var lastSendNs = 0L
+
+        try {
+            while (isSnapshotActive(ctx)) {
+                if (rtpPaused.get()) {
+                    prefilled = false
+                    nextDeadlineNs = 0L
+                    lastSendNs = 0L
+                    synchronized(ctx.pacerQueueLock) {
+                        ctx.pacerQueue.clear()
+                        try {
+                            ctx.pacerQueueLock.wait(50L)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                    }
+                    continue
+                }
+
+                var frame: ByteArray? = null
+                var depthBeforePop = 0
+                synchronized(ctx.pacerQueueLock) {
+                    while (isSnapshotActive(ctx) && !rtpPaused.get()) {
+                        val needed = if (prefilled) 1 else AudioPacerPolicy.PREFILL_FRAMES
+                        if (ctx.pacerQueue.size >= needed) {
+                            depthBeforePop = ctx.pacerQueue.size
+                            frame = ctx.pacerQueue.removeFirst()
+                            prefilled = true
+                            break
+                        }
+                        try {
+                            ctx.pacerQueueLock.wait(25L)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                    }
+                }
+
+                val payload = frame ?: continue
+                if (!isSnapshotActive(ctx) || rtpPaused.get()) continue
+
+                if (nextDeadlineNs > 0L) {
+                    var waitNs = nextDeadlineNs - System.nanoTime()
+                    while (waitNs > 150_000L && isSnapshotActive(ctx) && !rtpPaused.get()) {
+                        LockSupport.parkNanos(waitNs)
+                        if (Thread.interrupted() && !isSnapshotActive(ctx)) return
+                        waitNs = nextDeadlineNs - System.nanoTime()
+                    }
+                }
+                if (!isSnapshotActive(ctx) || rtpPaused.get()) continue
+
+                emitRtpPayload(ctx, payload)
+
+                val sentNs = System.nanoTime()
+                if (lastSendNs > 0L) {
+                    val gapMs = (sentNs - lastSendNs) / 1_000_000L
+                    updateMax(ctx.maxSendGapMs, gapMs)
+                }
+                lastSendNs = sentNs
+
+                val intervalNs = AudioPacerPolicy.adjustedIntervalNs(nominalNs, depthBeforePop)
+                nextDeadlineNs = AudioPacerPolicy.nextDeadlineNanos(nextDeadlineNs, sentNs, intervalNs)
+            }
+        } catch (e: Exception) {
+            if (isSnapshotActive(ctx)) {
+                logger.log("AUDIO", "✗ Greška u audio pacer petlji (tok #${ctx.generation}): ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Listens on our advertised `localControlPort` for BMW RTCP `0xD5`/`0xD6` retransmit requests
+     * and immediately resends the exact cached encrypted RTP packet from [RtpResendRingBuffer].
+     */
+    private fun rtcpReceiveLoop(ctx: TransportSnapshot, sock: DatagramSocket) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+        val buf = ByteArray(256)
+        var rxCount = 0
+
+        while (isSnapshotActive(ctx) && !sock.isClosed) {
+            val pkt = DatagramPacket(buf, buf.size)
+            try {
+                sock.receive(pkt)
+            } catch (_: Exception) {
+                break
+            }
+            if (!isSnapshotActive(ctx)) break
+
+            rxCount++
+            val req = CarPlayAudioResilience.parseRetransmitRequest(buf, pkt.length)
+            if (req == null) {
+                if (rxCount <= 5) {
+                    logger.log(
+                        "AUDIO",
+                        "RTCP ctrl #$rxCount od ${pkt.address.hostAddress}:${pkt.port} (${pkt.length} B): " +
+                            HexDump.toCompactHex(buf.copyOf(pkt.length), 24),
+                    )
+                }
+                continue
+            }
+
+            var hitsInReq = 0
+            for (seq in req.sequences()) {
+                ctx.retransmitRequests.incrementAndGet()
+                if (resendCachedPacket(ctx, seq)) {
+                    ctx.retransmitHits.incrementAndGet()
+                    hitsInReq++
+                } else {
+                    ctx.retransmitMisses.incrementAndGet()
+                }
+            }
+            if (rxCount <= 5 || rxCount % 25 == 0) {
+                logger.log(
+                    "AUDIO",
+                    "✓ RTCP retransmit #$rxCount (PT=0x${req.payloadType.toString(16)}, seq=${req.firstSequence}, " +
+                        "cnt=${req.count}, poslano=$hitsInReq/${req.count} → dataPort=${ctx.dataPort}) " +
+                        "od ${pkt.address.hostAddress}:${pkt.port}",
+                )
+            }
+        }
+    }
+
+    private fun resendCachedPacket(ctx: TransportSnapshot, sequence: Int): Boolean {
+        val wire = ctx.resendBuffer.lookup(sequence) ?: return false
+        val sock = ctx.dataSock
+        if (!isSnapshotActive(ctx) || sock.isClosed) return false
+        return try {
+            synchronized(ctx.dataSendLock) {
+                sock.send(DatagramPacket(wire, wire.size))
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun updateMax(target: AtomicLong, candidate: Long) {
+        var prev = target.get()
+        while (candidate > prev) {
+            if (target.compareAndSet(prev, candidate)) break
+            prev = target.get()
+        }
+    }
+
     private fun emitRtpPayload(
         ctx: TransportSnapshot,
         payload: ByteArray,
-        streamPackets: AtomicLong,
-        streamSyncs: AtomicLong,
     ) {
         val sock = ctx.dataSock
         if (!isSnapshotActive(ctx) || sock.isClosed) return
@@ -855,26 +1129,30 @@ class CarPlayAudioSender(
             streamKey = ctx.streamKey,
             nonceCounter = nonce,
         )
+        // Store BEFORE sending so even an immediate RTCP retransmit request hits the cache
+        ctx.resendBuffer.store(seq, wire)
 
         try {
-            sock.send(DatagramPacket(wire, wire.size))
+            synchronized(ctx.dataSendLock) {
+                sock.send(DatagramPacket(wire, wire.size))
+            }
             val totalCount = packetsSent.incrementAndGet()
-            val streamCount = streamPackets.incrementAndGet()
+            val streamCount = ctx.streamPackets.incrementAndGet()
+            ctx.windowPacketsSent.incrementAndGet()
             if (streamCount == 1L) {
                 logger.log(
                     "AUDIO",
                     "✓ Poslan prvi audio RTP paket #1 (tok #${ctx.generation}, ${wire.size} B, payload=${payload.size} B, pt=${ctx.candidate.streamType}, M=$isFirst, port=${ctx.dataPort})",
                 )
-                sendPhaseLockedSync(ctx, currentTs = ts, nextTs = nextTs, anchorNanos = emitNanos, streamSyncs = streamSyncs)
+                sendPhaseLockedSync(ctx, currentTs = ts, nextTs = nextTs, anchorNanos = emitNanos)
                 onStatsUpdate?.invoke(totalCount, nonSilentPackets.get(), recentPeak.get())
             } else if (isFirst || (streamCount % ctx.syncIntervalPackets) == 0L) {
-                // Phase-locked to the exact packet emission instant -> <0.5 ms clock jitter on BMW PLL
-                sendPhaseLockedSync(ctx, currentTs = ts, nextTs = nextTs, anchorNanos = emitNanos, streamSyncs = streamSyncs)
+                sendPhaseLockedSync(ctx, currentTs = ts, nextTs = nextTs, anchorNanos = emitNanos)
             }
         } catch (e: Exception) {
             if (!isSnapshotActive(ctx)) return
             udpDrops.incrementAndGet()
-            if (streamPackets.get() == 0L && udpDrops.get() <= 3L) {
+            if (ctx.streamPackets.get() == 0L && udpDrops.get() <= 3L) {
                 logger.log("AUDIO", "Upozorenje pri slanju UDP audio paketa (tok #${ctx.generation}): ${e.message}")
             }
         }
@@ -885,8 +1163,8 @@ class CarPlayAudioSender(
         currentTs: Long,
         nextTs: Long,
         anchorNanos: Long,
-        streamSyncs: AtomicLong,
     ) {
+        if (ctx.syncUnreachable.get()) return
         val sock = ctx.syncSock ?: return
         if (!isSnapshotActive(ctx) || sock.isClosed) return
 
@@ -911,15 +1189,22 @@ class CarPlayAudioSender(
         try {
             sock.send(DatagramPacket(packet, packet.size))
             syncPacketsSent.incrementAndGet()
-            val streamTotal = streamSyncs.incrementAndGet()
+            val streamTotal = ctx.streamSyncs.incrementAndGet()
             if (streamTotal <= 2L) {
                 logger.log(
                     "AUDIO",
                     "✓ Poslan phase-locked AudioSync #$streamTotal (tok #${ctx.generation}, PT=0xD4, first=$isFirst, rtpTs=$currentTs -> $nextTs)",
                 )
             }
+        } catch (_: PortUnreachableException) {
+            if (ctx.syncUnreachable.compareAndSet(false, true) && isSnapshotActive(ctx)) {
+                logger.log(
+                    "AUDIO",
+                    "BMW controlPort=${ctx.controlPort} vratio ICMP PortUnreachable na 0xD4 (očekivano za type=${ctx.candidate.streamType}) — prestajem slati 0xD4 na taj port",
+                )
+            }
         } catch (e: Exception) {
-            if (isSnapshotActive(ctx) && streamSyncs.get() == 0L) {
+            if (isSnapshotActive(ctx) && ctx.streamSyncs.get() == 0L) {
                 logger.log("AUDIO", "AudioSync (tok #${ctx.generation}, controlPort=${ctx.controlPort}) napomena: ${e.message}")
             }
         }

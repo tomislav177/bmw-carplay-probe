@@ -468,8 +468,11 @@ class SpotifyWebPlayerHost(
     }
 
     private inner class JsStateBridge {
+        @Volatile
+        private var lastLoggedWebVolPct: Int = -1
+
         @JavascriptInterface
-        fun onState(playing: Boolean, title: String?, artist: String?, docTitle: String?) {
+        fun onState(playing: Boolean, title: String?, artist: String?, docTitle: String?, rawVolPct: Int) {
             val cleanedTrack = SpotifyWebPolicy.cleanTrackLabel(title, artist, docTitle)
             var startedTransition = false
             var prevPlaying = false
@@ -485,11 +488,14 @@ class SpotifyWebPlayerHost(
                     trackTitle = cleanedTrack ?: curr.trackTitle,
                 )
             }
-            if (prevPlaying != playing || (playing && cleanedTrack != null && cleanedTrack != prevTrack)) {
+            val volNote = if (rawVolPct in 1..98) " (webVol=$rawVolPct% → 100%)" else ""
+            val volChanged = playing && rawVolPct in 1..98 && rawVolPct != lastLoggedWebVolPct
+            if (prevPlaying != playing || (playing && cleanedTrack != null && cleanedTrack != prevTrack) || volChanged) {
+                if (rawVolPct >= 0) lastLoggedWebVolPct = rawVolPct
                 val trackPart = cleanedTrack?.let { " — $it" }.orEmpty()
                 logger.log(
                     "SPOTIFY-WEB",
-                    if (playing) "▶ Spotify Web svira$trackPart" else "⏸ Spotify Web pauziran$trackPart",
+                    if (playing) "▶ Spotify Web svira$volNote$trackPart" else "⏸ Spotify Web pauziran$trackPart",
                 )
             }
             if (startedTransition) {

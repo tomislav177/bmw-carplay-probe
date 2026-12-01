@@ -161,6 +161,9 @@ class CarPlayRtspSession(
     private var sessionPrefs: ProbePrefs? = null
 
     @Volatile
+    private var sessionCarNetwork: Network? = null
+
+    @Volatile
     private var sessionHostStr: String? = null
 
     @Volatile
@@ -263,6 +266,7 @@ class CarPlayRtspSession(
         resetSessionCounters()
         running.set(true)
         sessionPrefs = prefs
+        sessionCarNetwork = carNetInfo.network
         sessionScreenCapture = screenCaptureManager
         sessionOnAudioStatusChanged = onAudioStatusChanged
         sessionSpotifyWebHost = spotifyWebHost
@@ -631,6 +635,7 @@ class CarPlayRtspSession(
         activeAudioStreamType = null
         activeAudioConnId = null
         activeAudioLabel = null
+        sessionCarNetwork = null
         sessionHostStr = null
         sessionPort = 0
         sessionSharedSecret = null
@@ -1653,6 +1658,7 @@ class CarPlayRtspSession(
     }
 
     private fun reopenAudioStreamAndAttach(startPaused: Boolean): NegotiatedAudioStream? {
+        val carNetwork = sessionCarNetwork ?: return null
         val hostStr = sessionHostStr ?: return null
         val port = sessionPort
         val display = sessionDisplay ?: return null
@@ -1665,6 +1671,7 @@ class CarPlayRtspSession(
         if (port <= 0 || !running.get()) return null
 
         val negotiated = negotiateAudioStreamOnBmw(
+            carNetwork = carNetwork,
             hostStr = hostStr,
             port = port,
             display = display,
@@ -1678,9 +1685,11 @@ class CarPlayRtspSession(
             newDataPort = negotiated.response.dataPort,
             newControlPort = negotiated.response.controlPort,
             newStreamKey = negotiated.audioKey,
+            newLocalControlSocket = negotiated.localControlSocket,
             startPaused = startPaused,
         )
         if (!attached) {
+            runCatching { negotiated.localControlSocket?.close() }
             logger.log("AUDIO", "✗ Lokalno pokretanje ponovno otvorenog audio transporta nije uspjelo — šaljem cleanup TEARDOWN")
             teardownSpecificAudioStream(
                 hostStr = hostStr,
@@ -1776,6 +1785,7 @@ class CarPlayRtspSession(
         val candidate: CarPlayAudioNegotiator.AudioStreamCandidate,
         val response: CarPlayAudioNegotiator.AudioSetupResponse,
         val audioKey: ByteArray,
+        val localControlSocket: DatagramSocket?,
     )
 
     private data class PreparedAudioStream(
@@ -1784,7 +1794,19 @@ class CarPlayRtspSession(
         val sender: CarPlayAudioSender,
     )
 
+    private fun openLocalAudioControlSocket(carNetwork: Network): DatagramSocket? =
+        runCatching {
+            DatagramSocket().apply {
+                reuseAddress = true
+                carNetwork.bindSocket(this)
+                runCatching { trafficClass = 0xB8 }
+            }
+        }.onFailure { e ->
+            logger.log("AUDIO", "Napomena: lokalni RTCP controlPort socket nije otvoren (${e.message})")
+        }.getOrNull()
+
     private fun negotiateAudioStreamOnBmw(
+        carNetwork: Network,
         hostStr: String,
         port: Int,
         display: DisplayNegotiation,
@@ -1804,12 +1826,19 @@ class CarPlayRtspSession(
         for (candidate in candidates) {
             if (!running.get()) return null
             val connId = (random.nextLong() and Long.MAX_VALUE) or 1L
+            var localCtrlSock = openLocalAudioControlSocket(carNetwork)
+            var localCtrlPort = localCtrlSock?.localPort ?: 0
             try {
-                logger.log("AUDIO", "TX SETUP [$reasonTag] $audioUri (${candidate.summary}, connId=$connId)")
+                logger.log(
+                    "AUDIO",
+                    "TX SETUP [$reasonTag] $audioUri (${candidate.summary}, connId=$connId" +
+                        (if (localCtrlPort > 0) ", localControlPort=$localCtrlPort" else "") + ")",
+                )
                 var body = CarPlayAudioNegotiator.buildSetupRequestBody(
                     candidate = candidate,
                     streamConnectionId = connId,
                     includeCodecFields = false,
+                    localControlPort = localCtrlPort,
                 )
                 var (statusLine, headers, respBody) = sendRtspRequest(
                     method = "SETUP",
@@ -1826,6 +1855,7 @@ class CarPlayRtspSession(
                         candidate = candidate,
                         streamConnectionId = connId,
                         includeCodecFields = true,
+                        localControlPort = localCtrlPort,
                     )
                     val retry = sendRtspRequest(
                         method = "SETUP",
@@ -1838,6 +1868,32 @@ class CarPlayRtspSession(
                     headers = retry.second
                     respBody = retry.third
                     logger.log("AUDIO", "RX SETUP [$reasonTag] audio (retry ct/sr) -> [$statusLine] headers=$headers body=${respBody.size} B")
+                }
+
+                if (!statusLine.contains("200") && localCtrlPort > 0 &&
+                    (statusLine.contains("400") || statusLine.contains("451") || statusLine.contains("461"))
+                ) {
+                    logger.log("AUDIO", "Audio SETUP [$reasonTag] odbijen s localControlPort=$localCtrlPort → ponavljam bez controlPort")
+                    runCatching { localCtrlSock?.close() }
+                    localCtrlSock = null
+                    localCtrlPort = 0
+                    body = CarPlayAudioNegotiator.buildSetupRequestBody(
+                        candidate = candidate,
+                        streamConnectionId = connId,
+                        includeCodecFields = false,
+                        localControlPort = 0,
+                    )
+                    val retryNoCtrl = sendRtspRequest(
+                        method = "SETUP",
+                        path = audioUri,
+                        body = body,
+                        contentType = "application/x-apple-binary-plist",
+                        timeoutMs = 8_000,
+                    )
+                    statusLine = retryNoCtrl.first
+                    headers = retryNoCtrl.second
+                    respBody = retryNoCtrl.third
+                    logger.log("AUDIO", "RX SETUP [$reasonTag] audio (retry bez controlPort) -> [$statusLine] headers=$headers body=${respBody.size} B")
                 }
 
                 if (!statusLine.contains("200") && statusLine.contains("404")) {
@@ -1857,6 +1913,7 @@ class CarPlayRtspSession(
 
                 if (!statusLine.contains("200")) {
                     logErrorBody("SETUP [$reasonTag] audio (${candidate.summary})", respBody)
+                    runCatching { localCtrlSock?.close() }
                     continue
                 }
 
@@ -1872,6 +1929,7 @@ class CarPlayRtspSession(
                 )
                 if (setupResp == null) {
                     logger.log("AUDIO", "Audio SETUP [$reasonTag] 200 OK ali bez valjanog dataPort-a — prelazim na sljedećeg kandidata")
+                    runCatching { localCtrlSock?.close() }
                     continue
                 }
 
@@ -1879,10 +1937,12 @@ class CarPlayRtspSession(
                 logger.log(
                     "AUDIO",
                     "✓ Audio stream dogovoren [$reasonTag]: ${candidate.summary} | dataPort=${setupResp.dataPort} | " +
-                        "controlPort=${setupResp.controlPort} | connId=$connId | key=${HexDump.toCompactHex(audioKey, 8)}…",
+                        "carControlPort=${setupResp.controlPort} | localControlPort=$localCtrlPort | " +
+                        "connId=$connId | key=${HexDump.toCompactHex(audioKey, 8)}…",
                 )
-                return NegotiatedAudioStream(candidate, setupResp, audioKey)
+                return NegotiatedAudioStream(candidate, setupResp, audioKey, localCtrlSock)
             } catch (e: Exception) {
+                runCatching { localCtrlSock?.close() }
                 logger.log("AUDIO", "Upozorenje pri audio SETUP [$reasonTag] (${candidate.summary}): ${e.message}")
             }
         }
@@ -1932,6 +1992,7 @@ class CarPlayRtspSession(
         }
 
         val negotiated = negotiateAudioStreamOnBmw(
+            carNetwork = carNetwork,
             hostStr = hostStr,
             port = port,
             display = display,
@@ -1955,6 +2016,8 @@ class CarPlayRtspSession(
             initialStreamKey = negotiated.audioKey,
             mutePhoneSpeaker = mutePhoneSpeaker,
             logger = logger,
+            initialLocalControlSocket = negotiated.localControlSocket,
+            isSpotifyWebPlayingProvider = { sessionSpotifyWebHost?.isPlaying == true },
             onDrmSilenceWarning = onAudioWarningChanged,
             onUserMediaPlaybackRequested = {
                 attemptUserInitiatedAudioRetake("korisnik pokrenuo medij na mobitelu")
@@ -2101,7 +2164,13 @@ class CarPlayRtspSession(
                     val sizeChanged = lastBodySize >= 0 && body.size != lastBodySize
                     if (count <= 3 || count % 15 == 0 || sizeChanged) {
                         val deltaNote = if (sizeChanged) " (promjena iz $lastBodySize B)" else ""
-                        logger.log("CARPLAY-KA", "RTSP POST /feedback #$count -> [$status] (${body.size} B$deltaNote)")
+                        val shouldDecode = body.isNotEmpty() && (count <= 3 || sizeChanged || count % 30 == 0)
+                        val summaryPart = if (shouldDecode) {
+                            CarPlayAudioNegotiator.formatFeedbackSummary(body)?.let { " | $it" }.orEmpty()
+                        } else {
+                            ""
+                        }
+                        logger.log("CARPLAY-KA", "RTSP POST /feedback #$count -> [$status] (${body.size} B$deltaNote)$summaryPart")
                     }
                     lastBodySize = body.size
                 } catch (e: SocketTimeoutException) {

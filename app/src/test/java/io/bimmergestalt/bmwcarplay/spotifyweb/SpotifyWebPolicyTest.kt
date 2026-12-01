@@ -140,6 +140,9 @@ class SpotifyWebPolicyTest {
         assertTrue(SpotifyWebPolicy.JS_FORCE_DESKTOP_VIEWPORT.contains("width=1024"))
         assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("HTMLMediaElement.prototype.play"))
         assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("playback-position"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("__bmwVolHooked"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("enforceFullVolume"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("rawVolPct"))
     }
 
     @Test

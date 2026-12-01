@@ -53,11 +53,13 @@ class CarPlayVideoSender(
     }
 
     companion object {
-        // 4.2 Mbps for 1280×480 (0.61 MP) keeps text/maps razor-sharp while leaving wide 2.4 GHz headroom for audio
-        private const val VIDEO_BITRATE_BPS = 4_200_000
+        // 3.2 Mbps CBR for 1280×480 (0.61 MP) stays razor-sharp while slashing 90-111 KB 2.4 GHz IDR bursts
+        private const val VIDEO_BITRATE_BPS = 3_200_000
+        private const val TCP_SEND_BUFFER_BYTES = 64 * 1024
         private const val DSCP_AF41_TRAFFIC_CLASS = 0x88 // WMM Video priority (strictly below Audio's 0xB8 WMM Voice)
         private const val KEEPALIVE_INTERVAL_MS = 1_000L
         private const val REPEAT_FRAME_AFTER_US = 100_000L // 100 ms -> min 10 fps when static
+        private const val I_FRAME_INTERVAL_SEC = 4
     }
 
     val width: Int = (rawWidth / 2) * 2
@@ -97,6 +99,7 @@ class CarPlayVideoSender(
         return try {
             val s = carNetwork.socketFactory.createSocket()
             s.tcpNoDelay = true
+            runCatching { s.sendBufferSize = TCP_SEND_BUFFER_BYTES }
             runCatching { s.trafficClass = DSCP_AF41_TRAFFIC_CLASS }
             s.soTimeout = 10_000
             s.connect(InetSocketAddress(host, dataPort), 5_000)
@@ -134,7 +137,7 @@ class CarPlayVideoSender(
             logger.log(
                 "VIDEO",
                 "✓ H.264 MediaCodec aktivan: ${width}×${height} @ ${targetFps}fps, " +
-                    "${VIDEO_BITRATE_BPS / 1_000_000.0} Mbps, BT.709 Limited, B-frames=0, " +
+                    "${VIDEO_BITRATE_BPS / 1_000_000.0} Mbps CBR, I=${I_FRAME_INTERVAL_SEC}s, BT.709 Limited, B-frames=0, " +
                     "keepAlive=${if (keepAliveWithStats) "opcode=5 (bplist stats)" else "opcode=2 (prazno)"}",
             )
             onSurfaceReady(surface)
@@ -179,6 +182,7 @@ class CarPlayVideoSender(
 
     private fun configureEncoder(): MediaCodec {
         val fullFormat = buildBaseFormat().apply {
+            runCatching { setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) }
             runCatching { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) }
             runCatching { setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709) }
             runCatching { setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED) }
@@ -190,7 +194,7 @@ class CarPlayVideoSender(
             codec.configure(fullFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec
         } catch (e: Exception) {
-            logger.log("VIDEO", "Upozorenje: puni MediaFormat odbijen (${e.message}) — pokušavam osnovni AVC profil bez KEY_LEVEL")
+            logger.log("VIDEO", "Upozorenje: puni MediaFormat odbijen (${e.message}) — pokušavam osnovni AVC profil bez KEY_LEVEL/CBR")
             runCatching { codec.release() }
             val fallbackCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             val fallbackFormat = buildBaseFormat().apply {
@@ -207,7 +211,7 @@ class CarPlayVideoSender(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
             setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC)
         }
 
     private fun drainLoop() {

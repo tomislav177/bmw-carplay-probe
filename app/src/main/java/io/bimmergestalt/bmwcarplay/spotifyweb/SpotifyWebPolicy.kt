@@ -198,9 +198,66 @@ object SpotifyWebPolicy {
           if (window.__bmwSpotifyObserverInstalled) { return; }
           window.__bmwSpotifyObserverInstalled = true;
           window.__bmwTrackedMedia = window.__bmwTrackedMedia || [];
+          window.__bmwRawWebVolPct = -1;
           var lastSig = '';
           var lastPosText = '';
           var lastPosAdvanceMs = 0;
+
+          var nativeVolDesc = null;
+          try {
+            nativeVolDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
+            if (nativeVolDesc && nativeVolDesc.set && nativeVolDesc.get && !HTMLMediaElement.prototype.__bmwVolHooked) {
+              HTMLMediaElement.prototype.__bmwVolHooked = true;
+              Object.defineProperty(HTMLMediaElement.prototype, 'volume', {
+                configurable: true,
+                enumerable: true,
+                get: function() { return nativeVolDesc.get.call(this); },
+                set: function(v) {
+                  var num = Number(v);
+                  if (isFinite(num)) {
+                    if (num > 0.01) {
+                      window.__bmwRawWebVolPct = Math.round(Math.min(1, num) * 100);
+                      nativeVolDesc.set.call(this, 1.0);
+                      return;
+                    }
+                    nativeVolDesc.set.call(this, Math.max(0, num));
+                    return;
+                  }
+                  nativeVolDesc.set.call(this, v);
+                }
+              });
+            }
+          } catch (e) {}
+
+          function enforceFullVolume(el) {
+            try {
+              if (!el) return;
+              var cur = nativeVolDesc && nativeVolDesc.get ? nativeVolDesc.get.call(el) : el.volume;
+              if (isFinite(cur) && cur > 0.01 && cur < 0.99) {
+                window.__bmwRawWebVolPct = Math.round(cur * 100);
+                if (nativeVolDesc && nativeVolDesc.set) {
+                  nativeVolDesc.set.call(el, 1.0);
+                } else {
+                  el.volume = 1.0;
+                }
+              }
+            } catch (e) {}
+          }
+
+          function readRawVolumePct() {
+            try {
+              if (window.__bmwRawWebVolPct >= 0) return window.__bmwRawWebVolPct;
+              var bar = document.querySelector('[data-testid="volume-bar"] input[type="range"]');
+              if (bar && bar.value !== '') {
+                var val = Number(bar.value);
+                var max = Number(bar.max || 1);
+                if (isFinite(val) && isFinite(max) && max > 0) {
+                  return Math.round(Math.max(0, Math.min(1, val / max)) * 100);
+                }
+              }
+            } catch (e) {}
+            return -1;
+          }
 
           function isPauseButtonActive() {
             try {
@@ -233,12 +290,14 @@ object SpotifyWebPolicy {
               }
               var tracked = window.__bmwTrackedMedia || [];
               for (var i = 0; i < tracked.length; i++) {
+                if (tracked[i]) enforceFullVolume(tracked[i]);
                 if (tracked[i] && !tracked[i].paused && !tracked[i].ended && tracked[i].readyState > 1) {
                   return true;
                 }
               }
               var els = document.querySelectorAll('audio, video');
               for (var j = 0; j < els.length; j++) {
+                enforceFullVolume(els[j]);
                 if (!els[j].paused && !els[j].ended && els[j].readyState > 1) {
                   return true;
                 }
@@ -274,10 +333,11 @@ object SpotifyWebPolicy {
                 artist = domInfo.artist;
               }
               var docTitle = document.title ? String(document.title) : '';
-              var sig = (playing ? '1' : '0') + '|' + title + '|' + artist + '|' + docTitle;
+              var rawVolPct = readRawVolumePct();
+              var sig = (playing ? '1' : '0') + '|' + title + '|' + artist + '|' + docTitle + '|' + rawVolPct;
               if (sig !== lastSig) {
                 lastSig = sig;
-                window.$JS_BRIDGE_NAME.onState(playing, title, artist, docTitle);
+                window.$JS_BRIDGE_NAME.onState(playing, title, artist, docTitle, rawVolPct);
               }
             } catch (e) {}
           }
@@ -288,11 +348,14 @@ object SpotifyWebPolicy {
               var origPlay = HTMLMediaElement.prototype.play;
               HTMLMediaElement.prototype.play = function() {
                 try {
+                  enforceFullVolume(this);
                   var list = window.__bmwTrackedMedia;
                   if (list.indexOf(this) === -1) {
                     list.push(this);
                     if (list.length > 8) list.shift();
-                    this.addEventListener('playing', reportState);
+                    var self = this;
+                    this.addEventListener('playing', function() { enforceFullVolume(self); reportState(); });
+                    this.addEventListener('volumechange', function() { enforceFullVolume(self); reportState(); });
                     this.addEventListener('pause', reportState);
                     this.addEventListener('ended', reportState);
                   }

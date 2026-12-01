@@ -31,8 +31,8 @@ object CarPlayAudioNegotiator {
     const val SPF_PCM = 352
     const val SPF_AAC_LC = 1024
 
-    const val DEFAULT_LATENCY_MS = 125
-    const val MIN_WIRELESS_BUFFER_LATENCY_MS = 125
+    const val DEFAULT_LATENCY_MS = 220
+    const val MIN_WIRELESS_BUFFER_LATENCY_MS = 220
     const val MIN_LATENCY_MS = 20
     const val MAX_LATENCY_MS = 250
 
@@ -292,6 +292,32 @@ object CarPlayAudioNegotiator {
             val flagText = if (flags.isEmpty()) "0x${f.outputFormatsMask.toString(16)}" else flags.joinToString(",")
             "t${f.streamType}/${f.audioType}=[$flagText]"
         }
+    }
+
+    /**
+     * Decodes a non-empty RTSP `POST /feedback` `bplist00` response body from the head unit into
+     * a compact one-line diagnostic summary (exposing live receiver audio `streams[]` telemetry
+     * such as `sampleTime`, `sr`, `type`, or buffer/loss counters).
+     */
+    fun formatFeedbackSummary(body: ByteArray): String? {
+        if (body.isEmpty()) return null
+        val root = runCatching { BinaryPlist.parse(body) as? Map<*, *> }.getOrNull() ?: return null
+        if (root.isEmpty()) return "{}"
+        val parts = ArrayList<String>()
+        val streams = root["streams"] as? List<*>
+        if (streams != null) {
+            val streamTexts = streams.mapNotNull { entry ->
+                val m = entry as? Map<*, *> ?: return@mapNotNull null
+                val kv = m.entries.joinToString(",") { (k, v) -> "$k=$v" }
+                "{$kv}"
+            }
+            parts.add("streams=[${streamTexts.joinToString("; ")}]")
+        }
+        for ((k, v) in root) {
+            if (k == "streams") continue
+            parts.add("$k=$v")
+        }
+        return parts.joinToString(" | ")
     }
 
     private fun readUnsignedPort(raw: Any?): Int {

@@ -75,7 +75,7 @@
    - **`v1.0.0` (Produkcija — `main`)**:
      - **OEM redizajn CarPlay Docka (`CarPlayDockRenderer`)** bez promjene `122×480` / `240×480` omjera: uklonjen `Dodir OK`, dodan čist veći sat + vektorska baterija s munjom punjenja `⚡` (upozorenje `⚠ Dodir OFF` samo pri grešci), full-bleed squircle ikone bez dvostrukog okvira, carbon-obsidian gradijent i oštri vektorski Natrag/Početna gumbi.
      - **Automatski 1× tihi oporavak nakon `2,2 s`** ako BMW pošalje rani RTSP `EOF` pri ponovnom spajanju dok je Wi-Fi živ (`ProbeOrchestrator`), te prigušivanje ponavljajućeg `eNOTIFICATION_NO_USER_INPUT` spama u logu (`CarPlayRtspSession`).
-6. **FAZA 5 (`v1.1.0-spotify-web`–`v1.1.3-spotify-web`, grana `feat/spotify-web-player`) — Ugrađeni službeni Spotify Web Player (`WebView` + Widevine EME → CarPlay Audio, 100 % POTVRĐENO UŽIVO U BMW X1 F48 ✓)**:
+6. **FAZA 5 (`v1.1.0-spotify-web`–`v1.1.4-spotify-web`, grana `feat/spotify-web-player`) — Ugrađeni službeni Spotify Web Player (`WebView` + Widevine EME → CarPlay Audio, 100 % POTVRĐENO UŽIVO U BMW X1 F48 ✓)**:
    - **Ključni nalazi živog testiranja na Galaxy S25 (Android 17) + BMW X1 F48**:
      - Službena Spotify Android aplikacija blokira `AudioPlaybackCapture` (`allowAudioPlaybackCapture="false"`).
      - Arhivirana grana `feat/spotify-connect` (`v1.1.1-spotify`, MIT Rust `librespot` JNI) uspješno se spaja, ali Spotify poslužitelji trajno odbijaju legacy eSDK v1 `audio_key` (`error audio key 0 1`) za novije račune (potvrđeno 19. 11. 2026., `librespot#1649`).
@@ -85,8 +85,12 @@
      - **Opcijski prekidač `Automatski pokreni u pozadini kad se BMW spoji`** (`ProbePrefs.autoStartSpotifyWebOnConnect`, `v1.1.1-spotify-web`): čim se BMW CarPlay spoji (Korak 7), tiho pokreće `WebView` u nevidljivom ne-interaktivnom sidru (`NonInteractiveBgContainer` iza `MainActivity`) da se `Web Player (Chrome)` sam pojavi u službenom Spotify appu bez ručnog otvaranja, a pri gašenju sesije uništava `WebView` (0,0% baterije u mirovanju).
      - **`v1.1.2`–`v1.1.3-spotify-web` stabilizacija**:
        - Popravljen FM-retake deadlock iz `session_20261201_182340.log` (tiho re-naoružavanje `AudioFocus`-a nakon 10 s — potvrđeno uživo u `session_20261201_200336_1.log`!) i dvosmjerno usklađivanje `aktivanMedij ↔ AUDIOFOCUS_LOSS` (`2,5 s` unazad za Chromium WebView koji šalje `aktivanMedij=true` ~133 ms prije `AUDIOFOCUS_LOSS`, `10 s` unaprijed za TuneIn).
-       - `HTMLMediaElement.prototype.play` hook (za odvojene `new Audio()` Widevine elemente koje Spotify ne stavlja u DOM) + Spotify `playback-position` / `control-button-playpause` detekcija u `JS_INSTALL_STATE_OBSERVER` i `PAUSE`, tako da Spotify Web sam pouzdano preuzima zvuk s BMW FM radija i uredno se pauzira pri FM1/FM2.
+       - `HTMLMediaElement.prototype.play` hook (za odvojene `new Audio()` Widevine elemente koje Spotify ne stavlja u DOM) + Spotify `playback-position` / `control-button-playpause` detekcija u `JS_INSTALL_STATE_OBSERVER` i `PAUSE`, tako da Spotify Web sam pouzdano preuzima zvuk s BMW FM radija i uredno se pauzira pri FM1/FM2 (potvrđeno uživo u `session_20261201_202046.log`).
        - `configChanges` na `MainActivity` + `onVisibilityAggregated` u `BackgroundAudioWebView` za neprekidnu dugotrajnu pozadinsku reprodukciju i glatke rotacije mobitela.
+     - **`v1.1.4-spotify-web` (Otklanjanje mikro-prekida zvuka + ujednačavanje glasnoće Spotify Web vs TuneIn, na temelju `session_20261201_202046.log`)**:
+       - **RTCP Retransmit + `controlPort` otkrivenje**: BMW `172.16.222.49:6011` vraćao je `ICMP PortUnreachable` na svaki `0xD4` paket (dokazano 8/8 puta: `AudioSync #2` uvijek na `rtpTs=93184` = 91. okvir umjesto 46.!), a nismo oglašavali lokalni `controlPort` u `SETUP`-u. Sada prije audio `SETUP`-a otvaramo lokalni UDP `controlPort` na `carNetwork`, oglašavamo ga BMW-u, keširamo zadnjih `512` kriptiranih RTP paketa (`RtpResendRingBuffer`) i trenutno ponavljamo izgubljene pakete na BMW RTCP `0xD5`/`0xD6` zahtjeve, uz automatsko gašenje `0xD4` slanja na `PortUnreachableException`.
+       - **Veći buffer + metronomski pacer + mirniji 2,4 GHz video**: `audioLatencyMs` povećan sa `125 ms` → `220 ms` (10,3 AAC okvira za 2,4 GHz Wi-Fi + RTCP retransmit), odvojen `carplay-audio-pacer` thread s `2`-okvirnim predpunjenjem (`AudioPacerPolicy`, eliminira AudioFlinger `960 vs 1024` ritmičke nalete), video smanjen s `4,2 Mbps VBR / I=2s` (`89–111 KB` IDR skokovi!) na `3,2 Mbps CBR / I=4s` + `64 KB` TCP send buffer, `TimingServer` na `DSCP EF` + `URGENT_AUDIO`, i dekodiranje BMW `162 B` `/feedback` bplist telemetrije u log.
+       - **Glasnoća Spotify Weba (`maxPeak 9.202` vs TuneIn `19.976`)**: `HTMLMediaElement.prototype.volume` setter zaključan na `100%` (`1.0` za sve `> 0.01`) uz logiranje sirove `webVol` vrijednosti + čisti headroom-svjesni `SpotifyAudioLeveler` (do `1,75×` / `+4,86 dB` samo dok svira Spotify Web, automatsko spuštanje prema `1,0×` na glasnim pjesmama i soft-knee limiter bez klipinga; TuneIn/NewPipe bit-točan bypass `1,0×`).
 
 ---
 
@@ -131,13 +135,15 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 ├── audio/
 │   ├── AudioOwnershipStateMachine.kt # Čisti Kotlin state machine (take/untake/borrow/unborrow, audioStreamOpen, TEARDOWN/SETUP, 1.2s potvrda bez mutinga)
 │   ├── DrmSilenceDetector.kt         # Detekcija tišine kod DRM aplikacija (Spotify/Netflix) dok je aktivna reprodukcija
-│   ├── CarPlayAudioNegotiator.kt     # Čisti Kotlin parser /info audioFormats/audioLatencies + RTSP SETUP i audio-only TEARDOWN builder
+│   ├── CarPlayAudioNegotiator.kt     # Čisti Kotlin parser /info audioFormats/audioLatencies + RTSP SETUP (220ms, localControlPort), TEARDOWN i /feedback bplist sažetak
 │   ├── CarPlayAudioFraming.kt        # Čisti Kotlin ChaCha20-Poly1305 RTP audio okvir + 20B PT=0xD4 AudioSyncPacket + PCM peak metrika
-│   ├── AacLcAudioEncoder.kt          # MediaCodec PCM16-LE -> sirovi 1024-uzorčni AAC-LC okviri (256/192 kbps)
-│   └── CarPlayAudioSender.kt         # AudioPlaybackCapture -> AAC-LC/PCM UDP RTP + phase-locked AudioSync + suspend/reattach transporta + siguran mute/focus/volume guard
+│   ├── CarPlayAudioResilience.kt     # Čisti Kotlin RTCP 0xD5/0xD6 retransmit parser, 512-paketni RtpResendRingBuffer i AudioPacerPolicy
+│   ├── SpotifyAudioLeveler.kt        # Čisti Kotlin headroom-svjesni soft-limited makeup gain za Spotify Web (bit-točan bypass 1.0x za ostale appove)
+│   ├── AacLcAudioEncoder.kt          # MediaCodec PCM16-LE -> sirovi 1024-uzorčni AAC-LC okviri (192/128 kbps)
+│   └── CarPlayAudioSender.kt         # AudioPlaybackCapture -> AAC-LC/PCM + pacer thread + RTCP retransmit + adaptivni 0xD4 + Spotify leveler + siguran mute/focus/volume guard
 ├── spotifyweb/
 │   ├── NonInteractiveBgContainer.kt  # Nevidljivi, ne-interaktivni prozor-sidro iza MainActivity za auto-pokretanje bez krađe dodira/fokusa
-│   ├── SpotifyWebPolicy.kt           # Čiste Kotlin politike: Desktop UA, Widevine-only dozvole, blokiranje spotify:/intent:, auto-start, usmjeravanje tipki i JS naredbe
+│   ├── SpotifyWebPolicy.kt           # Čiste Kotlin politike: Desktop UA, Widevine-only dozvole, blokiranje spotify:/intent:, 100% line-out glasnoća, auto-start, usmjeravanje tipki i JS naredbe
 │   ├── SpotifyWebPlayerHost.kt       # Lazy singleton WebView host s pozadinskom reprodukcijom, auto-startom pri BMW spajanju i 0% u mirovanju (shutdown)
 │   └── SpotifyWebPlayerActivity.kt   # Tamni full-screen player s kompaktnom BMW gornjom trakom (Natrag, Osvježi, Pozadina, Ugasi)
 ├── input/
@@ -157,14 +163,14 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │   │   ├── AirPlayPairingClient.kt   # Adaptivni HomeKit Pairing (Full / Transient 0x10 / Fast-Path)
 │   │   └── RtspControlCipher.kt      # ChaCha20-Poly1305 RTSP kriptiranje (strogi MTU <= 1422 B)
 │   └── rtsp/
-│       ├── TimingServer.kt           # UDP NTP timing server (0xD2 -> 0xD3) na carNetwork
+│       ├── TimingServer.kt           # UDP NTP timing server (0xD2 -> 0xD3, DSCP EF + URGENT_AUDIO) na carNetwork
 │       ├── VirtualIap2Tunnel.kt      # Virtualni Wi-Fi iAP2 handoff preko iAPSendMessage (FIFO worker)
 │       ├── RtspMessageMatching.kt    # Čisti Kotlin CSeq usklađivač RTSP odgovora i politika /feedback timeout-a
 │       ├── CarPlayHidDecoder.kt      # Fleksibilni top-level/params hidSendReport ekstraktor + strukturirani BMW Touch/Knob/Media/Phone dekoder
-│       └── CarPlayRtspSession.kt     # Kompletan CarPlay RTSP + Event + MENU povratak + dinamički audio TEARDOWN/SETUP + 3x Keep-Alive + Video & Audio orkestrator
+│       └── CarPlayRtspSession.kt     # Kompletan CarPlay RTSP + Event + MENU povratak + dinamički audio TEARDOWN/SETUP + RTCP controlPort + /feedback dekoder + 3x Keep-Alive
 ├── video/
 │   ├── CarPlayVideoFraming.kt        # 128-bajtno zaglavlje (VideoConfig/VideoFrame/KeepAlive opcode=5), avcC, SPS level 40
-│   ├── CarPlayVideoSender.kt         # MediaCodec H.264 (6.5 Mbps, BT.709, B=0) -> ChaCha20 TCP dataPort
+│   ├── CarPlayVideoSender.kt         # MediaCodec H.264 (3.2 Mbps CBR, I=4s, 64KB TCP buf, BT.709, B=0) -> ChaCha20 TCP dataPort
 │   └── TestPatternRenderer.kt        # Faza 2A dijagnostička slika (2 px obrub, gradijenti, Touch križić + iDrive)
 ├── session/
 │   ├── ProbeSessionState.kt          # Stanje 7 vizualnih koraka, audio upozorenja i MediaProjection status

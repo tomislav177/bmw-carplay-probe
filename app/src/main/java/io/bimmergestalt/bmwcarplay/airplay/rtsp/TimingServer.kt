@@ -1,6 +1,7 @@
 package io.bimmergestalt.bmwcarplay.airplay.rtsp
 
 import android.net.Network
+import android.os.Process
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -32,6 +33,7 @@ class TimingServer(
         return try {
             val s = DatagramSocket().apply {
                 reuseAddress = true
+                runCatching { trafficClass = DSCP_EF_TRAFFIC_CLASS }
             }
             carNetwork.bindSocket(s)
             socket = s
@@ -58,6 +60,7 @@ class TimingServer(
     }
 
     private fun receiveLoop(s: DatagramSocket) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         val buf = ByteArray(256)
         while (running.get()) {
             val pkt = DatagramPacket(buf, buf.size)
@@ -88,6 +91,7 @@ class TimingServer(
     }
 
     companion object {
+        private const val DSCP_EF_TRAFFIC_CLASS = 0xB8 // WMM Voice priority for low-jitter NTP sync
         private const val PT_TIMESYNC_REQUEST: Byte = 0xD2.toByte()
         private const val PT_TIMESYNC_RESPONSE: Byte = 0xD3.toByte()
         const val PACKET_BYTES = 32
