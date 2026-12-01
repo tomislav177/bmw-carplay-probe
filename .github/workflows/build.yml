@@ -79,15 +79,16 @@ jobs:
           tag_name: latest_build
           name: BMW CarPlay Probe v${{ steps.ver.outputs.version }} (latest_build)
           body: |
-            Automatski izgrađeni Debug APK za **BMW CarPlay Probe v${{ steps.ver.outputs.version }} (Faza 4B — Dinamička predaja zvuka BMW FM radiju + povrat na TuneIn/SmartTube)**.
+            Automatski izgrađeni Debug APK za **BMW CarPlay Probe v${{ steps.ver.outputs.version }} (Produkcija — OEM CarPlay Dock + stabilnost za put)**.
 
             - `applicationId`: `io.bimmergestalt.bmwcarplay`
-            - **Novosti u `v0.6.1`**:
-              1. **Čista predaja zvuka BMW FM/DAB radiju (tipke 1–8) bez pucanja CarPlay slike**: kad BMW pošalje `changeModes (audio=1/TAKE)`, aplikacija odmah zatvara `AudioRecord` i UDP utičnice, šalje `RTSP TEARDOWN { streams: [{ type: 102 }] }` (zatvara samo audio kanal, video `type=110` ostaje živ!) i potvrđuje `modesChanged (mainAudio=entity 2)` te pauzira medij i vraća glasnoću mobitela.
-              2. **Automatski povrat zvuka u BMW kad pokreneš TuneIn / SmartTube / NewPipe**: detektira trajni `AUDIOFOCUS_LOSS` + aktivni `USAGE_MEDIA` unutar 10 s buffering prozora, šalje `modesChanged (mainAudio=take)` + svježi mid-session `RTSP SETUP type=102`, i utišava zvučnik mobitela tek nakon 1,2 s potvrde bez protupreuzimanja BMW-a. Google Karte i Radarbot ne kradu FM radio.
-              3. **Brže spajanje (`-2,5 s`)**: `AirPlayInfoClient` uvijek prvo spaja IPv4 (`172.16.222.49`) prije link-local IPv6 (`fe80::...`).
-              4. **Ispravak zamrzavanja slike pod ~35° pri rotaciji mobitela**: duži One UI debounce (`280 ms` / `450 ms`) i pražnjenje `SurfaceTexture.updateTexImage()` prije zamjene `Surface`-a.
-              5. **Stalni potpis (`app/debug.keystore`)**: instalira se **direktno preko `v0.6.0` bez deinstalacije**!
+            - **Novosti u `v1.0.0`**:
+              1. **Tvornički OEM redizajn CarPlay Docka (omjeri `122×480` / `240×480` 100% očuvani)**:
+                 - Uklonjen natpis `Dodir OK` — zamijenjen čistim većim satom (`29 px`) i **OEM vektorskom ikonom baterije + postotkom** (zelena + munja `⚡` kad se puni, crvena ≤20%; upozorenje `⚠ Dodir OFF` prikazuje se samo ako je Pristupačnost ugašena).
+                 - **Full-bleed Apple CarPlay squircle ikone** bez dvostrukog okvira, tamni *carbon-obsidian* gradijent i oštri vektorski gumbi **Natrag / Početna**.
+              2. **Automatski 1× tihi oporavak nakon ranog RTSP `EOF`** kod ponovnog spajanja (nakon `2,2 s` dok je BMW Wi-Fi aktivan).
+              3. **Čisti logovi za duge vožnje**: prigušen spam ponavljajućih `eNOTIFICATION_NO_USER_INPUT` događaja.
+              4. **Stalni potpis (`app/debug.keystore`)**: instalira se **direktno preko `v0.6.1` bez deinstalacije**!
             - Commit: `${{ github.sha }}`
           files: ${{ steps.ver.outputs.apk }}
           make_latest: true

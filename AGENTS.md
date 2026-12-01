@@ -68,10 +68,13 @@
    - **`v0.6.0` (potvrđeno uživo u BMW X1 F48, `session_20261201_103231_1.log`)**:
      - Sigurno utišavanje zvučnika mobitela (`ADJUST_MUTE` + sinkroni `commit()` na disk + crash recovery u `ProbeApp`), `AudioOwnershipStateMachine` (`take`/`untake`/`borrow`/`unborrow`), privremeno odutišavanje za `USAGE_ASSISTANT` (Google Asistent/Bixby), 2× čuvar tipke glasnoće i `DrmSilenceDetector` (Spotify/Netflix blokiraju `AudioPlaybackCapture` na Androidu bez root-a).
      - Live test s `expModesReply=true` + pritiskom tipki FM1/FM2 dokazao je **točan uzrok pada CarPlay sesije na BMW `HU_ENTRYNAV2`**: nakon `changeModes (audio=1)` + `modesChanged (entity=2)` BMW je odgovorio `200 OK`, ali `/feedback` je i dalje vraćao `162 B` (audio stream `type=102` ostao otvoren bez RTP paketa!), pa je BMW nakon `3,34 s` srušio cijelu sesiju i automatski se ponovno spojio.
-   - **`v0.6.1` (aktualno)**:
-     - **Dinamički audio-only `RTSP TEARDOWN` + `modesChanged` kod FM prebacivanja (`audio=1`)**: FIFO `audioCtrlExecutor` odmah gasi `AudioRecord`/UDP transport (`suspendTransportForCarTake`), šalje `RTSP TEARDOWN { streams: [{ type: 102 }] }` (nikad prazni `{}`!), zatim šalje `modesChanged (mainScreen=entity 1, mainAudio=entity 2)` dok video `type=110` ostaje živ.
-     - **Automatski povrat zvuka kad krene TuneIn / SmartTube (`AUDIOFOCUS_LOSS` + `USAGE_MEDIA` unutar `10 s` prozora)** ili kad BMW pošalje `untake=2`: `modesChanged (mainAudio=take)` → svježi mid-session `RTSP SETUP type=102` (novi `connId` + ChaCha20 ključ, bez duplog `RECORD`) → `reattachTransportAndStart(...)` → prekidivih `1,2 s` potvrde prije utišavanja zvučnika mobitela.
-     - **Dodatni ciljani ispravci**: uklonjena nekorištena `[TTS-PROVJERA]` (korisnik izričito ne želi Google Maps TTS u aplikaciji), IPv4-first sortiranje u `AirPlayInfoClient` (`-2,5 s` pri spajanju), te duži One UI debounce (`280 ms` / `450 ms`) + `st.updateTexImage()` prije zamjene `Surface`-a protiv ~35° zamrzavanja slike pri rotaciji.
+   - **`v0.6.1` (100% POTVRĐENO UŽIVO u BMW X1 F48, `session_20261201_132935_1.log`..`134237.log`)**:
+     - **4 uzastopna ciklusa CarPlay ↔ BMW FM radio bez ijednog pada** (7 min, `16.062` video okvira, `10.136` audio paketa, `0` UDP/enc gubitaka): `RTSP TEARDOWN type=102 -> 200 OK` (8–15 ms), `/feedback` odmah pada `162 B → 0 B`, `modesChanged [fm-handoff] -> 200 OK`, a povrat preko TuneIn/NewPipe otvara `SETUP [mid-session] -> 200 OK` za ~1,5 s.
+     - Potvrđeno da BMW `HU_ENTRYNAV2` ne dopušta istovremenu BT vezu drugog mobitela dok je CarPlay aktivan (šalje `0xAE02`/`0x4159`/`0x4156` i zatvara CarPlay).
+     - Potvrđen rad SoundAssistant kombinacije (`utišajMob=false`, Google Karte/Radarbot 100%, NewPipe/TuneIn 0%): `AudioPlaybackCapture` hvata puni signal (`maxPeak=29.280`) za BMW dok navigacija i kamere pričaju na zvučniku mobitela bez eha.
+   - **`v1.0.0` (Produkcija — aktualno)**:
+     - **OEM redizajn CarPlay Docka (`CarPlayDockRenderer`)** bez promjene `122×480` / `240×480` omjera: uklonjen `Dodir OK`, dodan čist veći sat + vektorska baterija s munjom punjenja `⚡` (upozorenje `⚠ Dodir OFF` samo pri grešci), full-bleed squircle ikone bez dvostrukog okvira, carbon-obsidian gradijent i oštri vektorski Natrag/Početna gumbi.
+     - **Automatski 1× tihi oporavak nakon `2,2 s`** ako BMW pošalje rani RTSP `EOF` pri ponovnom spajanju dok je Wi-Fi živ (`ProbeOrchestrator`), te prigušivanje ponavljajućeg `eNOTIFICATION_NO_USER_INPUT` spama u logu (`CarPlayRtspSession`).
 
 ---
 

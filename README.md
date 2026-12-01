@@ -1,23 +1,24 @@
-# BMW CarPlay Probe (`Faza 1 + 2A + 4A + 4B ✓` — `v0.6.1`)
+# BMW CarPlay Probe (`v1.0.0` — Produkcija · BMW X1 F48 `HU_ENTRYNAV2`)
 
 Samostalna Android aplikacija (`io.bimmergestalt.bmwcarplay`) koja pretvara nerootani **Samsung Galaxy S25 (`SM-S931B`, Android 17)** u bežični CarPlay pošiljatelj za **BMW X1 F48 (`HU_ENTRYNAV2` / `BMW 04990`)** — bez roota, bez Shizukua, bez Google Android Auta i uz paralelni 5G mobilni internet!
 
-## Što donosi `v0.6.1` (Čista predaja zvuka BMW FM radiju + povrat na TuneIn/SmartTube)
-1. **Dinamički `RTSP TEARDOWN` (samo audio `type=102`) + `modesChanged` kod prebacivanja na BMW FM/DAB radio (tipke 1–8)**:
-   - Kad BMW preuzme `mainAudio` (`changeModes resourceID=2, transferType=1`), aplikacija trenutno obustavlja `AudioRecord` i UDP utičnice, šalje `RTSP TEARDOWN { streams: [{ type: 102 }] }` (zatvara samo audio kanal, **video `type=110` ostaje aktivan bez rušenja!**), šalje potvrdu `modesChanged (mainScreen=iPhone, mainAudio=BMW)`, pauzira medij na mobitelu i vraća glasnoću zvučnika mobitela da Google Karte ostanu čujne dok svira FM radio.
-2. **Automatski povrat zvuka u BMW kad korisnik pokrene TuneIn / SmartTube / NewPipe**:
-   - Kad korisnik na FM radiju pokrene medijsku aplikaciju (`AUDIOFOCUS_LOSS` + potvrda aktivnog `USAGE_MEDIA` unutar `10 s` prozora za 5G buffering), aplikacija šalje `modesChanged (mainAudio=take)` + otvara svježi mid-session audio stream (`RTSP SETUP type=102`, novi `connId` i ChaCha20 ključ — bez duplog `RECORD`), te čeka `1,2 s` potvrdu bez protupreuzimanja prije utišavanja zvučnika mobitela.
-   - Google Karte i Radarbot koriste kratki transient fokus pa **nikad ne kradu FM radio**.
-3. **Brže spajanje (IPv4 prije IPv6 link-local)** — `AirPlayInfoClient` sortira IPv4 (`172.16.222.49`) ispred mDNS IPv6 (`fe80::...`), štedeći `2,5 s` timeout pri svakom spajanju.
-4. **Ispravak povremenog zamrzavanja slike pod ~35° pri rotaciji mobitela** — duži One UI debounce (`280 ms` / `450 ms`) i pražnjenje `SurfaceTexture.updateTexImage()` prije zamjene `Surface`-a.
-5. **Uklonjena nekorištena Google TTS provjera** (prema želji korisnika) + **stalni potpis (`app/debug.keystore`)** za direktnu instalaciju bez deinstalacije.
+## Što donosi `v1.0.0` (Produkcijska verzija za vožnju)
+1. **Redizajnirani tvornički OEM CarPlay Dock (omjeri `122×480` / `240×480` 100% očuvani)**:
+   - Uklonjen razvojni natpis `Dodir OK` — umjesto njega čist, veći sat (`29 px`) i **OEM vektorska ikona baterije + postotak** (zelena s munjom `⚡` na punjaču, crvena ispod 20%; upozorenje `⚠ Dodir OFF` prikazuje se samo ako Pristupačnost nije uključena).
+   - **Full-bleed Apple CarPlay squircle ikone** bez dvostrukog okvira, elegantan BMW-plavi aktivni indikator, tamni *carbon-obsidian* gradijent i oštri vektorski gumbi **Natrag / Početna**.
+2. **Automatski 1× tihi oporavak pri ranom RTSP `EOF` kod ponovnog spajanja**:
+   - Ako BMW zatvori RTSP odmah pri ponovnom spajanju dok čisti staru sesiju (a Wi-Fi je i dalje aktivan), aplikacija sama pokreće jedan miran ponovni pokušaj nakon `2,2 s` bez diranja mobitela u vožnji.
+3. **Čisti logovi za duge vožnje**:
+   - Prigušeno ponavljajuće logiranje BMW `eNOTIFICATION_NO_USER_INPUT` događaja dok se lista iDrive izbornik.
+4. **Potvrđeno uživo u BMW X1 F48 (`v0.6.1`, 4 loga, 16.062+ sličica, 0 padova)**:
+   - 4 uzastopna ciklusa **CarPlay zvuk ↔ BMW FM radio** (`RTSP TEARDOWN type=102 -> 200 OK` za 8–15 ms, `/feedback 162 B → 0 B`, automatski `SETUP [mid-session]` povrat kad krene TuneIn/NewPipe), 10+ rotacija bez zamrzavanja i `IPv4-first` spajanje iz 1. pokušaja.
 
 ## Izgradnja i testovi
 ```bash
 ./gradlew testDebugUnitTest lintDebug assembleDebug
 ```
 
-Gotovi Debug APK za sideload automatski se objavljuje na GitHub Release tagu [`latest_build`](https://github.com/tomislav177/bmw-carplay-probe/releases/tag/latest_build).
+Gotovi Debug APK za sideload automatski se objavljuje na GitHub Release tagu [`latest_build`](https://github.com/tomislav177/bmw-carplay-probe/releases/tag/latest_build) (stalni potpis `app/debug.keystore` — nadogradnja bez deinstalacije).
 
 ## Povijest verzija
 - **v0.1.3–v0.1.7 (Faza 1 ✓)** — BT RFCOMM, iAP2, MFi CP2.0C 20 B, `0x5703`, foreground `WifiNetworkSpecifier` uz 5G, `GET /info` 200 OK.
@@ -25,5 +26,5 @@ Gotovi Debug APK za sideload automatski se objavljuje na GitHub Release tagu [`l
 - **v0.3.0 (Faza 3A — arhiviran AAP test)** — potvrđeno doma na S25 da Google Android Auto (`127.0.0.1:5277`) odgovara `AAP 1.7`, ali strogo zahtijeva zatvoreni Google Automotive Link CA certifikat; uvedeni stalni potpis (`app/debug.keystore`), `MENU` povratak i `Auto-connect`.
 - **v0.4.0 (Faza 4A ✓)** — potvrđeno uživo u BMW X1 F48 (6m49s, `22.950+` okvira): `MediaProjection` + OpenGL ES 2.0 `MirrorDockGlRenderer`, Smart Crop (`122 px`) & 1:1 Fit (`240 px`) CarPlay Dock, Lijevo/Desno, klizači rezanja, birač 4 aplikacije i `BmwTouchAccessibilityService`.
 - **v0.5.0–v0.5.1 (Faza 4B ✓)** — Nativni CarPlay Wi-Fi zvuk aplikacija (`type=102` AAC-LC 48 kHz ChaCha20 UDP RTP + phase-locked `PT=0xD4` AudioSync), `AudioPlaybackCapture`, atomski SurfaceFlinger rebind pri rotaciji, RTSP `CSeq` usklađivanje i otpornost `/feedback` keep-alivea.
-- **v0.6.0 (Faza 4B ✓)** — Sigurno `ADJUST_MUTE` utišavanje mobitela sa sinkronim spremanjem na disk, `AudioOwnershipStateMachine` (`take`/`untake`/`borrow`/`unborrow`), privremeno odutišavanje za Google Asistenta/Bixbyja, čuvar tipke glasnoće i `DrmSilenceDetector` (Spotify/Netflix upozorenje).
-- **v0.6.1 (Faza 4B — aktualno)** — Dinamički audio-only `RTSP TEARDOWN` + `modesChanged` kod prebacivanja na BMW FM radio (tipke 1–8) bez pucanja video sesije, mid-session `RTSP SETUP` povrat zvuka kad krene TuneIn/SmartTube, IPv4-first spajanje i ispravak zamrzavanja slike pod ~35° pri rotaciji.
+- **v0.6.0–v0.6.1 (Faza 4B ✓)** — Sigurno `ADJUST_MUTE` utišavanje mobitela, `AudioOwnershipStateMachine`, dinamički audio-only `RTSP TEARDOWN` + `modesChanged` kod FM tipki 1–8 bez pucanja slike, mid-session `RTSP SETUP` povrat za TuneIn/NewPipe, IPv4-first spajanje i ispravak rotacije.
+- **v1.0.0 (Produkcija — aktualno)** — Tvornički OEM redizajn CarPlay Docka (vektorska baterija s punjenjem, uklonjen `Dodir OK`, full-bleed squircle ikone, vektorski Natrag/Početna), automatski 1× oporavak nakon ranog RTSP `EOF` i čistiji logovi za duga putovanja.

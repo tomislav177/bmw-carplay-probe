@@ -209,6 +209,10 @@ class CarPlayRtspSession(
     private val lastVirtualIap2Status = AtomicReference<String?>(null)
     private val dumpedHidKinds = ConcurrentHashMap<CarPlayHidDecoder.DeviceKind, AtomicInteger>()
 
+    @Volatile
+    private var lastNoUserInputLogMs: Long = 0L
+    private val suppressedNoUserInputCount = AtomicInteger(0)
+
     private enum class HidArmChannel(val labelHr: String) {
         CONTROL_AND_EVENT("Control :7000 + Event"),
         EVENT_ONLY("Event (neblokirajuće)"),
@@ -648,6 +652,8 @@ class CarPlayRtspSession(
         viap2KeepaliveCount.set(0)
         lastVirtualIap2Status.set(null)
         dumpedHidKinds.clear()
+        lastNoUserInputLogMs = 0L
+        suppressedNoUserInputCount.set(0)
     }
 
     // ---- Step 1: Adaptive HomeKit Pairing ----
@@ -1255,11 +1261,34 @@ class CarPlayRtspSession(
                         2L -> audioTransferType = tType
                     }
                 }
-                logger.log(
-                    "CARPLAY-EVENT",
-                    "RX BMW changeModes (reason='$reasonStr', screen=$screenTransferType, audio=$audioTransferType) " +
-                        "params=${BinaryPlist.formatReadable(params, "  ")}",
-                )
+                val isRepetitiveNoUserInput =
+                    reasonStr.equals("eNOTIFICATION_NO_USER_INPUT", ignoreCase = true) &&
+                        screenTransferType == 1L &&
+                        audioTransferType == null
+                if (isRepetitiveNoUserInput) {
+                    val nowMs = SystemClock.uptimeMillis()
+                    if (nowMs - lastNoUserInputLogMs < 5_000L) {
+                        suppressedNoUserInputCount.incrementAndGet()
+                    } else {
+                        val suppressed = suppressedNoUserInputCount.getAndSet(0)
+                        lastNoUserInputLogMs = nowMs
+                        val suffix = if (suppressed > 0) " (+$suppressed ponovljenih prigušeno)" else ""
+                        logger.log(
+                            "CARPLAY-EVENT",
+                            "RX BMW changeModes (reason='$reasonStr', screen=1, audio=null — BMW izbornik aktivan, sesija živi)$suffix",
+                        )
+                    }
+                } else {
+                    val suppressed = suppressedNoUserInputCount.getAndSet(0)
+                    if (suppressed > 0) {
+                        logger.log("CARPLAY-EVENT", "Prigušeno $suppressed ponovljenih eNOTIFICATION_NO_USER_INPUT događaja")
+                    }
+                    logger.log(
+                        "CARPLAY-EVENT",
+                        "RX BMW changeModes (reason='$reasonStr', screen=$screenTransferType, audio=$audioTransferType) " +
+                            "params=${BinaryPlist.formatReadable(params, "  ")}",
+                    )
+                }
                 if (audioTransferType != null) {
                     val actions = audioOwnership.onCarAudioTransfer(audioTransferType!!)
                     if (audioTransferType == AudioOwnershipStateMachine.TRANSFER_TAKE) {
@@ -1278,7 +1307,7 @@ class CarPlayRtspSession(
                         reclaimDisplayAfterMenu("changeModes:$reasonStr")
                     }
 
-                    screenTransferType == 1L || screenTransferType == 3L -> {
+                    !isRepetitiveNoUserInput && (screenTransferType == 1L || screenTransferType == 3L) -> {
                         logger.log(
                             "CARPLAY-EVENT",
                             "BMW privremeno preuzeo zaslon (screen=$screenTransferType, sesija ostaje aktivna)",

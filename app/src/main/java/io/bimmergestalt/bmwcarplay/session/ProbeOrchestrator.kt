@@ -67,6 +67,7 @@ class ProbeOrchestrator(
     private val airPlayProbeRunning = AtomicBoolean(false)
     private val airPlayInfoSucceeded = AtomicBoolean(false)
     private val videoSessionRunning = AtomicBoolean(false)
+    private val earlyConnectAutoRetryUsed = AtomicBoolean(false)
     private val sessionFailedMfiLengths: MutableSet<Int> = Collections.synchronizedSet(HashSet())
 
     private val screenCaptureManager = ScreenCaptureManager(context, logger)
@@ -167,6 +168,7 @@ class ProbeOrchestrator(
         val gen = sessionGen.incrementAndGet()
         airPlayProbeRunning.set(false)
         airPlayInfoSucceeded.set(false)
+        earlyConnectAutoRetryUsed.set(false)
         sessionFailedMfiLengths.clear()
         lastCarPlayStartSession = null
         activeCarNetInfo.set(null)
@@ -238,6 +240,7 @@ class ProbeOrchestrator(
         val gen = sessionGen.incrementAndGet()
         airPlayProbeRunning.set(false)
         airPlayInfoSucceeded.set(false)
+        earlyConnectAutoRetryUsed.set(false)
         lastCarPlayStartSession = null
         activeCarNetInfo.set(null)
         pendingForegroundWifi.set(null)
@@ -847,6 +850,7 @@ class ProbeOrchestrator(
                     },
                     onVideoStarted = { display ->
                         if (sessionGen.get() != gen) return@runSession
+                        earlyConnectAutoRetryUsed.set(false)
                         activeDisplayLabel = "${display.width}×${display.height} @ ${display.maxFps}fps ($modePrefix)"
                         val audioSuffix = activeAudioLabel?.let { " · Zvuk: $it" } ?: ""
                         _state.update {
@@ -875,12 +879,51 @@ class ProbeOrchestrator(
                     onFailure = { reasonHr ->
                         if (sessionGen.get() != gen) return@runSession
                         airPlayInfoSucceeded.set(false)
-                        logger.log("AIRPLAY-INFO", "Resetiram airPlayInfoSucceeded=false nakon greške sesije — spreman za automatsko ponovno spajanje BMW-a")
-                        _state.update {
-                            it.copy(
-                                statusHeadlineHr = "CarPlay video greška: $reasonHr",
-                                audioWarningHr = null,
-                            ).updateStep(STEP_CARPLAY_VIDEO, StepStatus.ERROR, reasonHr)
+                        val isEarlyEof = reasonHr.contains("EOF", ignoreCase = true) ||
+                            reasonHr.contains("reset", ignoreCase = true)
+                        if (isEarlyEof &&
+                            activeCarNetInfo.get() != null &&
+                            earlyConnectAutoRetryUsed.compareAndSet(false, true)
+                        ) {
+                            logger.log(
+                                "AIRPLAY-INFO",
+                                "BMW je rano zatvorio RTSP ($reasonHr) dok je Wi-Fi aktivan — pokrećem 1 automatski oporavak za 2,2 s...",
+                            )
+                            _state.update {
+                                it.copy(
+                                    statusHeadlineHr = "Ponovno spajanje s BMW-om za 2 s...",
+                                    audioWarningHr = null,
+                                ).updateStep(STEP_CARPLAY_VIDEO, StepStatus.IN_PROGRESS, "Automatski oporavak nakon EOF...")
+                            }
+                            Thread(
+                                Runnable eofRetry@{
+                                    try {
+                                        Thread.sleep(2_200L)
+                                    } catch (_: InterruptedException) {
+                                        return@eofRetry
+                                    }
+                                    if (sessionGen.get() == gen &&
+                                        _state.value.isRunning &&
+                                        activeCarNetInfo.get() != null &&
+                                        !airPlayInfoSucceeded.get() &&
+                                        !videoSessionRunning.get()
+                                    ) {
+                                        ensureAirPlayProbeRunning(gen)
+                                    }
+                                },
+                                "carplay-eof-retry-gen$gen",
+                            ).apply {
+                                isDaemon = true
+                                start()
+                            }
+                        } else {
+                            logger.log("AIRPLAY-INFO", "Resetiram airPlayInfoSucceeded=false nakon greške sesije — spreman za automatsko ponovno spajanje BMW-a")
+                            _state.update {
+                                it.copy(
+                                    statusHeadlineHr = "CarPlay video greška: $reasonHr",
+                                    audioWarningHr = null,
+                                ).updateStep(STEP_CARPLAY_VIDEO, StepStatus.ERROR, reasonHr)
+                            }
                         }
                     },
                     onEnded = { reasonHr ->
