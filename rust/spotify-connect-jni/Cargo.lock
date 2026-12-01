@@ -1207,7 +1207,6 @@ dependencies = [
 [[package]]
 name = "librespot-core"
 version = "0.8.0"
-source = "git+https://github.com/librespot-org/librespot.git?rev=15e02e86c72d96dd39d548e3749f00abe39ffdde#15e02e86c72d96dd39d548e3749f00abe39ffdde"
 dependencies = [
  "aes",
  "base64 0.22.1",

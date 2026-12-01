@@ -218,6 +218,12 @@ async fn run_engine_loop(
     session_config.device_id = config.device_id.clone();
     session_config.tmp_dir = config.cache_dir.clone();
 
+    info!(
+        "librespot identity: platform_os={}, client_id={}...",
+        librespot_core::config::OS,
+        &session_config.client_id[..session_config.client_id.len().min(8)]
+    );
+
     let connect_config = ConnectConfig {
         name: config.device_name.clone(),
         device_type: DeviceType::Automobile,

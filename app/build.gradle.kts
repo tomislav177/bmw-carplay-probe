@@ -11,8 +11,8 @@ android {
         applicationId = "io.bimmergestalt.bmwcarplay"
         minSdk = 31
         targetSdk = 34
-        versionCode = 19
-        versionName = "1.1.0-spotify"
+        versionCode = 20
+        versionName = "1.1.1-spotify"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

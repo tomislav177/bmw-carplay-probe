@@ -244,7 +244,7 @@ class SpotifyConnectManager(
             // Keep logs informative without drowning the session log in noisy HTTP/mDNS chatter
             if (level == "ERR" || level == "WARN" || message.contains("bmw_spotify_connect") ||
                 message.contains("Connecting to AP") || message.contains("Authenticated as") ||
-                message.contains("Loading <")
+                message.contains("Loading <") || message.contains("dealer") || message.contains("Spirc")
             ) {
                 logger.log("SPOTIFY", "[$level] $message")
             }
