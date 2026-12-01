@@ -24,6 +24,9 @@ import androidx.core.content.ContextCompat
 import io.bimmergestalt.bmwcarplay.airplay.rtsp.TimingServer
 import io.bimmergestalt.bmwcarplay.config.ProbePrefs
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
+import io.bimmergestalt.bmwcarplay.spotify.PcmAudioMixer
+import io.bimmergestalt.bmwcarplay.spotify.SpotifyConnectManager
+import io.bimmergestalt.bmwcarplay.spotify.SpotifyPcmResampler
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -66,6 +69,7 @@ class CarPlayAudioSender(
     initialStreamKey: ByteArray,
     mutePhoneSpeaker: Boolean,
     private val logger: DiagnosticLogger,
+    private val spotifyManager: SpotifyConnectManager? = null,
     private val onStatsUpdate: ((packetsSent: Long, nonSilentPackets: Long, peak: Int) -> Unit)? = null,
     private val onDrmSilenceWarning: ((warningHr: String?) -> Unit)? = null,
     private val onUserMediaPlaybackRequested: (() -> Unit)? = null,
@@ -224,6 +228,7 @@ class CarPlayAudioSender(
 
         Thread({
             if (!running.get()) return@Thread
+            spotifyManager?.pausePlayback("BMW preuzeo zvuk (FM radio)")
             pausePhoneMedia(holdFocus = true, reason = "BMW preuzeo zvuk (FM radio)")
             try {
                 Thread.sleep(MEDIA_PAUSE_SETTLE_MS)
@@ -296,6 +301,7 @@ class CarPlayAudioSender(
         val controlPort: Int,
         val syncIntervalPackets: Long,
         val framePcmBytes: Int,
+        val spotifyResampler: SpotifyPcmResampler?,
     )
 
     /**
@@ -475,6 +481,17 @@ class CarPlayAudioSender(
             firstSyncSent = false
             transportRunning.set(true)
 
+            val spotifyResampler = if (spotifyManager != null) {
+                spotifyManager.setCarPlayConsumerActive(true)
+                SpotifyPcmResampler(
+                    inputRate = SpotifyPcmResampler.SPOTIFY_NATIVE_RATE,
+                    outputRate = localCandidate.sampleRate,
+                    channels = localCandidate.channels,
+                )
+            } else {
+                null
+            }
+
             val snapshot = TransportSnapshot(
                 generation = gen,
                 recorder = recorder,
@@ -487,6 +504,7 @@ class CarPlayAudioSender(
                 controlPort = localControlPort,
                 syncIntervalPackets = localSyncInterval,
                 framePcmBytes = framePcmBytes,
+                spotifyResampler = spotifyResampler,
             )
 
             logger.log(
@@ -494,7 +512,8 @@ class CarPlayAudioSender(
                 "✓ CarPlay audio ${if (gen == 1) "pokrenut" else "ponovno pokrenut (tok #$gen)"}: ${localCandidate.summary} → ${host.hostAddress}:$localDataPort" +
                     (if (localControlPort > 0) " (phase-locked sync svaka $localSyncInterval pak., controlPort=$localControlPort)" else " (bez controlPort)") +
                     (if (startPaused) " [pauziran zbog BMW borrow]" else "") +
-                    " | AudioPlaybackCapture=[MEDIA, GAME, UNKNOWN]",
+                    " | AudioPlaybackCapture=[MEDIA, GAME, UNKNOWN]" +
+                    (if (spotifyManager != null) " + Spotify Connect (${prefs.spotifyDeviceName})" else ""),
             )
 
             val thread = Thread({ captureLoop(snapshot) }, "carplay-audio-capture-$gen").apply {
@@ -515,6 +534,7 @@ class CarPlayAudioSender(
     }
 
     private fun stopTransportLocked(): Long {
+        spotifyManager?.setCarPlayConsumerActive(false)
         val prevRecorder = audioRecord
         audioRecord = null
         val prevEncoder = aacEncoder
@@ -546,6 +566,7 @@ class CarPlayAudioSender(
     @Synchronized
     fun stop() {
         val wasRunning = running.getAndSet(false)
+        spotifyManager?.setCarPlayConsumerActive(false)
         unregisterPlaybackWatcher()
         unregisterVolumeKeyGuard()
         cancelPendingAssistantRemute()
@@ -616,10 +637,13 @@ class CarPlayAudioSender(
     private fun captureLoop(ctx: TransportSnapshot) {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         val pcmBuf = ByteArray(ctx.framePcmBytes)
+        val spotifyPcmBuf = if (ctx.spotifyResampler != null) ByteArray(ctx.framePcmBytes) else null
         var firstSignalLogged = false
+        var firstSpotifySignalLogged = false
         var lastHealthAtMs = SystemClock.uptimeMillis()
         var windowPackets = 0L
         var windowSignal = 0L
+        var windowSpotifyFrames = 0L
         var windowMaxPeak = 0
         val streamPackets = AtomicLong(0L)
         val streamSyncs = AtomicLong(0L)
@@ -641,7 +665,27 @@ class CarPlayAudioSender(
                 }
                 if (!isSnapshotActive(ctx) || filled < ctx.framePcmBytes) break
 
-                val peak = CarPlayAudioFraming.computePeakPcm16(pcmBuf, ctx.framePcmBytes)
+                val capturePeak = CarPlayAudioFraming.computePeakPcm16(pcmBuf, ctx.framePcmBytes)
+                var spotifyActiveFrame = false
+                if (spotifyManager != null && spotifyManager.isRunning && ctx.spotifyResampler != null && spotifyPcmBuf != null) {
+                    val gotSpotify = ctx.spotifyResampler.readOutputFrame(
+                        outBytes = spotifyPcmBuf,
+                        outFrameCount = ctx.candidate.samplesPerFrame,
+                    ) { scratch, maxLen ->
+                        spotifyManager.readPcm44kStereo(scratch, maxLen)
+                    }
+                    if (gotSpotify) {
+                        spotifyActiveFrame = true
+                        windowSpotifyFrames++
+                        PcmAudioMixer.mixInPlace(pcmBuf, spotifyPcmBuf, ctx.framePcmBytes, capturePeak)
+                    }
+                }
+
+                val peak = if (spotifyActiveFrame) {
+                    CarPlayAudioFraming.computePeakPcm16(pcmBuf, ctx.framePcmBytes)
+                } else {
+                    capturePeak
+                }
                 if (peak > windowMaxPeak) windowMaxPeak = peak
                 recentPeak.set(peak)
 
@@ -649,7 +693,13 @@ class CarPlayAudioSender(
                 if (hasSignal) {
                     nonSilentPackets.incrementAndGet()
                     windowSignal++
-                    if (!firstSignalLogged) {
+                    if (spotifyActiveFrame && !firstSpotifySignalLogged) {
+                        firstSpotifySignalLogged = true
+                        logger.log(
+                            "AUDIO",
+                            "✓✓ Detektiran Spotify Connect zvuk (\"${prefs.spotifyDeviceName}\", tok #${ctx.generation}, peak=$peak/32768) — šaljem ravno na BMW zvučnike!",
+                        )
+                    } else if (!spotifyActiveFrame && !firstSignalLogged) {
                         firstSignalLogged = true
                         logger.log(
                             "AUDIO",
@@ -666,8 +716,11 @@ class CarPlayAudioSender(
 
                 when (drmSilenceDetector.onCaptureSample(nowMs, activeMediaPlayerPresent.get(), peak)) {
                     DrmSilenceDetector.Event.DRM_SILENCE_DETECTED -> {
-                        val warnMsg =
+                        val warnMsg = if (prefs.spotifyConnectEnabled) {
+                            "Spotify blokira snimanje zvuka (DRM) — u Spotify aplikaciji klikni ikonu uređaja i odaberi \"${prefs.spotifyDeviceName}\"!"
+                        } else {
                             "Aktivna aplikacija blokira snimanje zvuka (DRM, npr. Spotify) — Android bez root-a ne dopušta slanje tog zvuka u BMW."
+                        }
                         logger.log("AUDIO", "⚠ $warnMsg")
                         onDrmSilenceWarning?.invoke(warnMsg)
                     }
@@ -700,14 +753,16 @@ class CarPlayAudioSender(
                     val total = packetsSent.get()
                     val sigTotal = nonSilentPackets.get()
                     val encDrops = ctx.encoder?.totalDroppedInputFrames ?: 0L
+                    val spotifyTag = if (windowSpotifyFrames > 0L) ", spotify=$windowSpotifyFrames" else ""
                     logger.log(
                         "AUDIO",
-                        "Statistika zvuka (15s, tok #${ctx.generation}): +$windowPackets paketa (sa zvukom=$windowSignal, maxPeak=$windowMaxPeak) | " +
+                        "Statistika zvuka (15s, tok #${ctx.generation}): +$windowPackets paketa (sa zvukom=$windowSignal$spotifyTag, maxPeak=$windowMaxPeak) | " +
                             "ukupno=$total, sync=${syncPacketsSent.get()}, UDP odbac=${udpDrops.get()}, encOdbac=$encDrops",
                     )
                     onStatsUpdate?.invoke(total, sigTotal, windowMaxPeak)
                     windowPackets = 0L
                     windowSignal = 0L
+                    windowSpotifyFrames = 0L
                     windowMaxPeak = 0
                     lastHealthAtMs = nowMs
                 }

@@ -60,7 +60,12 @@ class ProbePrefs(context: Context) {
         private const val KEY_SAVED_MEDIA_VOLUME = "carplay_audio_saved_media_vol_v1"
         private const val KEY_VOLUME_MUTED_BY_APP = "carplay_audio_muted_by_app_v1"
         private const val KEY_REPLY_AUDIO_CHANGE_MODES = "audio_fm_handoff_teardown_v2"
+        private const val KEY_SPOTIFY_CONNECT_ENABLED = "spotify_connect_enabled_v1"
+        private const val KEY_SPOTIFY_DEVICE_NAME = "spotify_connect_device_name_v1"
+        private const val KEY_SPOTIFY_DEVICE_ID = "spotify_connect_device_id_v1"
         private const val PREFIX_MFI_SERIAL_OK = "mfi_ok_len_"
+
+        const val DEFAULT_SPOTIFY_DEVICE_NAME = "CarPlay Audio"
 
         private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 
@@ -186,6 +191,34 @@ class ProbePrefs(context: Context) {
         set(value) {
             prefs.edit().putBoolean(KEY_REPLY_AUDIO_CHANGE_MODES, value).apply()
         }
+
+    var spotifyConnectEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SPOTIFY_CONNECT_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SPOTIFY_CONNECT_ENABLED, value).apply()
+        }
+
+    var spotifyDeviceName: String
+        get() = prefs.getString(KEY_SPOTIFY_DEVICE_NAME, DEFAULT_SPOTIFY_DEVICE_NAME)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_SPOTIFY_DEVICE_NAME
+        set(value) {
+            val clean = value.trim().take(32).ifEmpty { DEFAULT_SPOTIFY_DEVICE_NAME }
+            prefs.edit().putString(KEY_SPOTIFY_DEVICE_NAME, clean).apply()
+        }
+
+    fun getOrCreateSpotifyDeviceId(): String {
+        val existing = prefs.getString(KEY_SPOTIFY_DEVICE_ID, null)?.trim()
+        if (!existing.isNullOrEmpty() && existing.length == 40) {
+            return existing
+        }
+        val seed = "bmw-carplay-probe-" + java.util.UUID.randomUUID().toString()
+        val digest = java.security.MessageDigest.getInstance("SHA-1").digest(seed.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        prefs.edit().putString(KEY_SPOTIFY_DEVICE_ID, hex).apply()
+        return hex
+    }
 
     var mirrorLayoutMode: MirrorLayoutMode
         get() {

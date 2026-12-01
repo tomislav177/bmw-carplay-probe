@@ -21,6 +21,7 @@ import io.bimmergestalt.bmwcarplay.mirror.MirrorDisplayConfig
 import io.bimmergestalt.bmwcarplay.mirror.MirrorDockGlRenderer
 import io.bimmergestalt.bmwcarplay.mirror.ScreenCaptureManager
 import io.bimmergestalt.bmwcarplay.net.CarWifiConnector
+import io.bimmergestalt.bmwcarplay.spotify.SpotifyConnectManager
 import io.bimmergestalt.bmwcarplay.video.CarPlayVideoSender
 import io.bimmergestalt.bmwcarplay.video.TestPatternRenderer
 import java.io.ByteArrayOutputStream
@@ -175,6 +176,9 @@ class CarPlayRtspSession(
     private var sessionScreenCapture: ScreenCaptureManager? = null
 
     @Volatile
+    private var sessionSpotifyManager: SpotifyConnectManager? = null
+
+    @Volatile
     private var sessionOnAudioStatusChanged: ((String?) -> Unit)? = null
 
     @Volatile
@@ -211,6 +215,8 @@ class CarPlayRtspSession(
 
     @Volatile
     private var lastNoUserInputLogMs: Long = 0L
+    @Volatile
+    private var lastCarTakeAudioAtMs: Long = 0L
     private val suppressedNoUserInputCount = AtomicInteger(0)
 
     private enum class HidArmChannel(val labelHr: String) {
@@ -246,6 +252,7 @@ class CarPlayRtspSession(
         initialMirrorConfig: MirrorDisplayConfig,
         audioEnabled: Boolean,
         mutePhoneSpeaker: Boolean,
+        spotifyManager: SpotifyConnectManager? = null,
         onStageUpdate: (detailHr: String) -> Unit,
         onVideoStarted: (display: DisplayNegotiation) -> Unit,
         onAudioStatusChanged: (statusHr: String?) -> Unit,
@@ -259,11 +266,20 @@ class CarPlayRtspSession(
         running.set(true)
         sessionPrefs = prefs
         sessionScreenCapture = screenCaptureManager
+        sessionSpotifyManager = spotifyManager
         sessionOnAudioStatusChanged = onAudioStatusChanged
         sessionTakesAudio = audioEnabled && videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR
         audioOwnership = AudioOwnershipStateMachine(carPlayAudioConfigured = sessionTakesAudio)
         audioCtrlExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "carplay-audio-ctrl").apply { isDaemon = true }
+        }
+        if (sessionTakesAudio && spotifyManager != null) {
+            spotifyManager.setOnPlaybackStartedListener {
+                val nowMs = SystemClock.uptimeMillis()
+                if (running.get() && audioOwnership.takenByCar && (nowMs - lastCarTakeAudioAtMs) >= 1_500L) {
+                    attemptUserInitiatedAudioRetake("Spotify Connect pokrenuo reprodukciju")
+                }
+            }
         }
 
         val resolvedAddr = try {
@@ -548,6 +564,7 @@ class CarPlayRtspSession(
                         configProvider = { glRenderer.currentConfig },
                         onDockPressedChanged = { action -> glRenderer.setDockPressedAction(action) },
                         onDockFocusSlotChanged = { slot -> glRenderer.setDockFocusedSlot(slot) },
+                        spotifyManager = sessionSpotifyManager,
                     )
                     mirrorRendererRef.set(glRenderer)
                     mirrorInputRouterRef.set(inputRouter)
@@ -625,6 +642,8 @@ class CarPlayRtspSession(
         sessionSharedSecret = null
         sessionDisplay = null
         sessionScreenCapture = null
+        sessionSpotifyManager?.setOnPlaybackStartedListener(null)
+        sessionSpotifyManager = null
         sessionOnAudioStatusChanged = null
 
         audioSenderRef.getAndSet(null)?.stop()
@@ -1292,6 +1311,7 @@ class CarPlayRtspSession(
                 if (audioTransferType != null) {
                     val actions = audioOwnership.onCarAudioTransfer(audioTransferType!!)
                     if (audioTransferType == AudioOwnershipStateMachine.TRANSFER_TAKE) {
+                        lastCarTakeAudioAtMs = SystemClock.uptimeMillis()
                         synchronized(retakeConfirmLock) {
                             retakeConfirmLock.notifyAll()
                         }
@@ -1941,6 +1961,7 @@ class CarPlayRtspSession(
             initialStreamKey = negotiated.audioKey,
             mutePhoneSpeaker = mutePhoneSpeaker,
             logger = logger,
+            spotifyManager = sessionSpotifyManager,
             onDrmSilenceWarning = onAudioWarningChanged,
             onUserMediaPlaybackRequested = {
                 attemptUserInitiatedAudioRetake("korisnik pokrenuo medij na mobitelu")

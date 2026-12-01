@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - main
+      - 'feat/**'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -11,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    name: Test, Lint & Build Debug APK
+    name: Rust JNI, Test, Lint & Build Debug APK
     runs-on: ubuntu-latest
 
     steps:
@@ -33,14 +37,38 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
+      - name: Set up Rust toolchain (aarch64-linux-android)
+        run: |
+          rustup update stable
+          rustup target add aarch64-linux-android
+
+      - name: Cache Rust cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/spotify-connect-jni/target/
+          key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('rust/spotify-connect-jni/Cargo.toml', 'rust/spotify-connect-jni/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-arm64-
+
+      - name: Set up Android SDK & NDK r28
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;28.2.13676358"
+
+      - name: Run Rust unit tests & build libbmw_spotify_connect.so (arm64-v8a, 16 KB aligned)
+        run: |
+          cargo test --manifest-path rust/spotify-connect-jni/Cargo.toml
+          chmod +x scripts/build_rust_android.sh
+          ./scripts/build_rust_android.sh
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -64,6 +92,7 @@ jobs:
           if-no-files-found: error
 
       - name: Remove older APK assets from latest_build release
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -74,22 +103,16 @@ jobs:
           done
 
       - name: Publish / update latest_build GitHub Release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest_build
           name: BMW CarPlay Probe v${{ steps.ver.outputs.version }} (latest_build)
           body: |
-            Automatski izgrađeni Debug APK za **BMW CarPlay Probe v${{ steps.ver.outputs.version }} (Produkcija — OEM CarPlay Dock + stabilnost za put)**.
-
+            Automatski izgrađeni Debug APK za **BMW CarPlay Probe v${{ steps.ver.outputs.version }}**.
             - `applicationId`: `io.bimmergestalt.bmwcarplay`
-            - **Novosti u `v1.0.0`**:
-              1. **Tvornički OEM redizajn CarPlay Docka (omjeri `122×480` / `240×480` 100% očuvani)**:
-                 - Uklonjen natpis `Dodir OK` — zamijenjen čistim većim satom (`29 px`) i **OEM vektorskom ikonom baterije + postotkom** (zelena + munja `⚡` kad se puni, crvena ≤20%; upozorenje `⚠ Dodir OFF` prikazuje se samo ako je Pristupačnost ugašena).
-                 - **Full-bleed Apple CarPlay squircle ikone** bez dvostrukog okvira, tamni *carbon-obsidian* gradijent i oštri vektorski gumbi **Natrag / Početna**.
-              2. **Automatski 1× tihi oporavak nakon ranog RTSP `EOF`** kod ponovnog spajanja (nakon `2,2 s` dok je BMW Wi-Fi aktivan).
-              3. **Čisti logovi za duge vožnje**: prigušen spam ponavljajućih `eNOTIFICATION_NO_USER_INPUT` događaja.
-              4. **Stalni potpis (`app/debug.keystore`)**: instalira se **direktno preko `v0.6.1` bez deinstalacije**!
             - Commit: `${{ github.sha }}`
           files: ${{ steps.ver.outputs.apk }}
           make_latest: true
           overwrite_files: true
+

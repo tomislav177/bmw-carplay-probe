@@ -72,9 +72,14 @@
      - **4 uzastopna ciklusa CarPlay ↔ BMW FM radio bez ijednog pada** (7 min, `16.062` video okvira, `10.136` audio paketa, `0` UDP/enc gubitaka): `RTSP TEARDOWN type=102 -> 200 OK` (8–15 ms), `/feedback` odmah pada `162 B → 0 B`, `modesChanged [fm-handoff] -> 200 OK`, a povrat preko TuneIn/NewPipe otvara `SETUP [mid-session] -> 200 OK` za ~1,5 s.
      - Potvrđeno da BMW `HU_ENTRYNAV2` ne dopušta istovremenu BT vezu drugog mobitela dok je CarPlay aktivan (šalje `0xAE02`/`0x4159`/`0x4156` i zatvara CarPlay).
      - Potvrđen rad SoundAssistant kombinacije (`utišajMob=false`, Google Karte/Radarbot 100%, NewPipe/TuneIn 0%): `AudioPlaybackCapture` hvata puni signal (`maxPeak=29.280`) za BMW dok navigacija i kamere pričaju na zvučniku mobitela bez eha.
-   - **`v1.0.0` (Produkcija — aktualno)**:
+   - **`v1.0.0` (Produkcija — `main`)**:
      - **OEM redizajn CarPlay Docka (`CarPlayDockRenderer`)** bez promjene `122×480` / `240×480` omjera: uklonjen `Dodir OK`, dodan čist veći sat + vektorska baterija s munjom punjenja `⚡` (upozorenje `⚠ Dodir OFF` samo pri grešci), full-bleed squircle ikone bez dvostrukog okvira, carbon-obsidian gradijent i oštri vektorski Natrag/Početna gumbi.
      - **Automatski 1× tihi oporavak nakon `2,2 s`** ako BMW pošalje rani RTSP `EOF` pri ponovnom spajanju dok je Wi-Fi živ (`ProbeOrchestrator`), te prigušivanje ponavljajućeg `eNOTIFICATION_NO_USER_INPUT` spama u logu (`CarPlayRtspSession`).
+6. **FAZA 5 (`v1.1.0-spotify`, grana `feat/spotify-connect`) — Ugrađeni Spotify Connect prijemnik (`librespot` Rust JNI → CarPlay Audio Sink)**:
+   - Čista MIT-licencirana Rust JNI knjižnica (`rust/spotify-connect-jni/`, `libbmw_spotify_connect.so`, `arm64-v8a`, `0x4000` 16 KB ELF alignment za Android 15–17 / Galaxy S25) bazirana na `librespot-org/librespot` (`dev` commit `15e02e8`, čisti Rust `rustls-tls-webpki-roots` + `symphonia` Ogg Vorbis 320 kbps dekoder — 0 vanjskih C/OpenSSL/ALSA ovisnosti, 0 heap alokacija u real-time JNI PCM čitanju, `shutdown_notify` za trenutno gašenje bez ANR-a).
+   - **Dvojna prijava bez DRM blokade**: jednokratni službeni OAuth Device Authorization Flow (`https://spotify.com/pair?code=XXXXXX` s `KEYMASTER_CLIENT_ID` za Android kompatibilnost) **+** lokalni LAN-only Zeroconf HTTP/mDNS (`librespot-discovery` + Android `NsdManager` `_spotify-connect._tcp`, isključuje `rmnet`/`tun`/`172.16.222.*`). Trajni `reusable_credentials` u `filesDir/spotify_cache/credentials.json` (bez volume cachea → uvijek 100% digitalni nivo prema BMW-u) omogućuju čisti **5G Cloud Spotify Connect** u BMW-u bez nepotrebnog mDNS prometa na 2,4 GHz CarPlay Wi-Fi-ju.
+   - **Izravni PCM put u BMW CarPlay RTP (`type=102`)**: `CarPlayPcmSink` → thread-safe `PcmRingBuffer` s adaptivnim backpressureom → 4-točkasti Catmull-Rom `SpotifyPcmResampler` (44,1 → 48 kHz) → `PcmAudioMixer` → postojeći `CarPlayAudioSender` (`AacLcAudioEncoder` + ChaCha20 UDP RTP + `PT=0xD4` sync).
+   - **FM handoff + volan/dock + kućni test + 0% u mirovanju**: BMW FM `take` automatski pauzira Spotify (`Spirc::pause()`), ponovni Play ili promjena pjesme u Spotifyju vraća CarPlay audio s FM-a (`SETUP type=102`), tipke na volanu i docku pametno upravljaju Spotifyjem kad svira (a TuneIn/NewPipe zadržavaju kontrolu kad je Spotify pauziran), u aplikaciji je dostupan **kućni test na zvučniku mobitela** (`SpotifyLocalPreviewPlayer`), a nakon jednokratnog uparivanja ili zaustavljanja sesije Rust motor se 100% gasi (0,0% baterije u mirovanju).
 
 ---
 
@@ -154,9 +159,18 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │   └── ProbeOrchestrator.kt          # Orkestrator BT -> iAP2 -> Wi-Fi -> mDNS -> /info -> CarPlay Video, Mirror & Audio
 ├── service/
 │   └── ProbeForegroundService.kt     # ForegroundService (connectedDevice|mediaProjection), PARTIAL_WAKE_LOCK, gumb Zaustavi
+├── spotify/
+│   ├── SpotifyNativeBridge.kt        # Sigurni JNI wrapper za libbmw_spotify_connect.so (Rust librespot 0.8.0)
+│   ├── SpotifyPcmResampler.kt        # Čisti Kotlin 4-točkasti Catmull-Rom resampler (44.1 kHz -> 48 kHz)
+│   ├── PcmAudioMixer.kt              # Saturirajući PCM16-LE mikser (AudioPlaybackCapture + Spotify Connect)
+│   ├── SpotifyNsdAdvertiser.kt       # Nativni Android NsdManager (_spotify-connect._tcp) + MulticastLock
+│   ├── SpotifyLocalPreviewPlayer.kt  # Opcionalni 44.1 kHz AudioTrack player za kućni test bez BMW-a
+│   └── SpotifyConnectManager.kt      # Lifecycle, StateFlow, spotify.com/pair, Spirc naredbe (0% u mirovanju)
 └── ui/
-    └── MainActivity.kt               # Material 3 sučelje na hrvatskom, klizači rezanja, 4 dock ikone, CarPlay zvuk, Pristupačnost, live log
+    └── MainActivity.kt               # Material 3 sučelje na hrvatskom, klizači rezanja, 4 dock ikone, CarPlay zvuk, Spotify Connect, Pristupačnost, live log
 ```
+
+Rust JNI projekt: `rust/spotify-connect-jni/` (`pcm_ring.rs`, `sink.rs`, `jni_callbacks.rs`, `engine.rs`, `lib.rs`) + `scripts/build_rust_android.sh`.
 
 ---
 

@@ -11,6 +11,7 @@ import io.bimmergestalt.bmwcarplay.mirror.CarPlayDockLayout.DockAction
 import io.bimmergestalt.bmwcarplay.mirror.DockAppCatalog
 import io.bimmergestalt.bmwcarplay.mirror.MirrorDisplayConfig
 import io.bimmergestalt.bmwcarplay.mirror.MirrorLayoutMath
+import io.bimmergestalt.bmwcarplay.spotify.SpotifyConnectManager
 
 /**
  * Routes decoded BMW HID input reports (1:1 Touch, 4-way iDrive Knob + rotary wheel,
@@ -23,6 +24,7 @@ class BmwMirrorInputRouter(
     private val configProvider: () -> MirrorDisplayConfig,
     private val onDockPressedChanged: (DockAction?) -> Unit,
     private val onDockFocusSlotChanged: (Int?) -> Unit,
+    private val spotifyManager: SpotifyConnectManager? = null,
 ) {
     private enum class TouchOwner {
         NONE,
@@ -239,11 +241,42 @@ class BmwMirrorInputRouter(
             prev = prevMedia
             prevMedia = m
         }
-        if (m.next && prev?.next != true) dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT, "Volan: Sljedeća")
-        if (m.prev && prev?.prev != true) dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS, "Volan: Prethodna")
-        if (m.playPause && prev?.playPause != true) dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "Volan: Play/Pauza")
-        if (m.play && prev?.play != true) dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY, "Volan: Play")
-        if (m.pause && prev?.pause != true) dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE, "Volan: Pauza")
+        if (m.next && prev?.next != true) {
+            dispatchSmartMedia("next", KeyEvent.KEYCODE_MEDIA_NEXT, "Volan: Sljedeća")
+        }
+        if (m.prev && prev?.prev != true) {
+            dispatchSmartMedia("prev", KeyEvent.KEYCODE_MEDIA_PREVIOUS, "Volan: Prethodna")
+        }
+        if (m.playPause && prev?.playPause != true) {
+            dispatchSmartMedia("play_pause", KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "Volan: Play/Pauza")
+        }
+        if (m.play && prev?.play != true) {
+            dispatchSmartMedia("play", KeyEvent.KEYCODE_MEDIA_PLAY, "Volan: Play")
+        }
+        if (m.pause && prev?.pause != true) {
+            dispatchSmartMedia("pause", KeyEvent.KEYCODE_MEDIA_PAUSE, "Volan: Pauza")
+        }
+    }
+
+    private fun shouldRouteMediaToSpotify(): Boolean {
+        val sp = spotifyManager ?: return false
+        if (!sp.isConnected) return false
+        if (sp.isPlaying) return true
+        if (sp.state.value.nowPlayingLabel == null) return false
+        // If Spotify is paused while another Android media app (e.g. TuneIn/NewPipe) is playing,
+        // keep steering-wheel & dock media buttons routed to that active Android media app.
+        val otherMusicActive = runCatching {
+            context.getSystemService(AudioManager::class.java)?.isMusicActive == true
+        }.getOrDefault(false)
+        return !otherMusicActive
+    }
+
+    private fun dispatchSmartMedia(spotifyCmd: String, keyCode: Int, labelHr: String) {
+        val sp = spotifyManager
+        if (sp != null && shouldRouteMediaToSpotify() && sp.sendCommand(spotifyCmd)) {
+            return
+        }
+        dispatchMediaKey(keyCode, labelHr)
     }
 
     private fun forwardContentTouch(down: Boolean, phoneX: Float, phoneY: Float) {
@@ -283,9 +316,9 @@ class BmwMirrorInputRouter(
                 logger.log("DOCK", if (ok) "⌂ Početna (GLOBAL_ACTION_HOME)" else "⌂ Početna zahtijeva uključenu Pristupačnost")
             }
 
-            DockAction.MediaPrev -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS, "Dock: ⏮ Prethodna")
-            DockAction.MediaPlayPause -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "Dock: ⏯ Play/Pauza")
-            DockAction.MediaNext -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT, "Dock: ⏭ Sljedeća")
+            DockAction.MediaPrev -> dispatchSmartMedia("prev", KeyEvent.KEYCODE_MEDIA_PREVIOUS, "Dock: ⏮ Prethodna")
+            DockAction.MediaPlayPause -> dispatchSmartMedia("play_pause", KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "Dock: ⏯ Play/Pauza")
+            DockAction.MediaNext -> dispatchSmartMedia("next", KeyEvent.KEYCODE_MEDIA_NEXT, "Dock: ⏭ Sljedeća")
         }
     }
 

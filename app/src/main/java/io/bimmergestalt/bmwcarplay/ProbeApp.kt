@@ -6,6 +6,7 @@ import io.bimmergestalt.bmwcarplay.audio.CarPlayAudioSender
 import io.bimmergestalt.bmwcarplay.config.ProbePrefs
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
 import io.bimmergestalt.bmwcarplay.session.ProbeOrchestrator
+import io.bimmergestalt.bmwcarplay.spotify.SpotifyConnectManager
 
 /**
  * Lightweight Application class holding process-scoped diagnostic and CarPlay Mirror components.
@@ -18,6 +19,9 @@ class ProbeApp : Application() {
     lateinit var logger: DiagnosticLogger
         private set
 
+    lateinit var spotifyManager: SpotifyConnectManager
+        private set
+
     lateinit var orchestrator: ProbeOrchestrator
         private set
 
@@ -28,7 +32,8 @@ class ProbeApp : Application() {
         logger = DiagnosticLogger(this).apply {
             fullHexEnabled = prefs.fullHexEnabled
         }
-        orchestrator = ProbeOrchestrator(this, prefs, logger)
+        spotifyManager = SpotifyConnectManager(this, prefs, logger)
+        orchestrator = ProbeOrchestrator(this, prefs, logger, spotifyManager)
 
         // Capture any unexpected fatal crash directly into the active session log on disk
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()

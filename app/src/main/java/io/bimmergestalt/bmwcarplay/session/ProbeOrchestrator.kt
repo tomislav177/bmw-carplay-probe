@@ -22,6 +22,7 @@ import io.bimmergestalt.bmwcarplay.iap2.link.Iap2LinkChannel
 import io.bimmergestalt.bmwcarplay.mirror.ScreenCaptureManager
 import io.bimmergestalt.bmwcarplay.net.CarWifiConnector
 import io.bimmergestalt.bmwcarplay.service.ProbeForegroundService
+import io.bimmergestalt.bmwcarplay.spotify.SpotifyConnectManager
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_AIRPLAY_INFO
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_BT_RFCOMM
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_CARPLAY_VIDEO
@@ -40,11 +41,11 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Master orchestrator for Phase 1/2A/4A Wireless CarPlay + Screen Mirror & OEM CarPlay Dock:
+ * Master orchestrator for Phase 1/2A/4A/4B/5 Wireless CarPlay + Screen Mirror, OEM CarPlay Dock & Spotify Connect:
  * Step 1 (BT RFCOMM) -> Step 2 (iAP2 Link) -> Step 3 (MFi & Ident) ->
  * Step 4 (0x5703 Wi-Fi Creds) -> Step 5 (BMW Wi-Fi Join) ->
  * Step 6 (mDNS _carplay-ctrl / _airplay + AirPlay GET /info) ->
- * Step 7 (CarPlay Video Stream: live Screen Mirror + CarPlay Dock + BMW Touch/iDrive, or diagnostic test pattern).
+ * Step 7 (CarPlay Video Stream: live Screen Mirror + CarPlay Dock + BMW Touch/iDrive + Audio/Spotify Connect).
  *
  * Strictly preserves the Bluetooth iAP2 RFCOMM session while joining Wi-Fi and
  * querying AirPlay (closing BT causes BMW HU_ENTRYNAV2 to drop CarPlay immediately).
@@ -53,6 +54,7 @@ class ProbeOrchestrator(
     private val context: Context,
     private val prefs: ProbePrefs,
     private val logger: DiagnosticLogger,
+    private val spotifyManager: SpotifyConnectManager,
 ) {
     private data class PendingWifiJoin(
         val gen: Long,
@@ -192,9 +194,16 @@ class ProbeOrchestrator(
             "BT MAC mobitela=$phoneMac | Ciljani auto=${target?.let { "${it.name} (${it.address})" } ?: "Automatski BMW*"} | " +
                 "Izvor=${videoSource.labelHr} | Raspored=${mirrorCfg.layoutMode.name} | Dock=${mirrorCfg.dockSide.name} | " +
                 "Rezanje=${mirrorCfg.cropTopPx}/${mirrorCfg.cropBottomPx}px | MediaProjection=${screenCaptureManager.hasActiveProjection()} | " +
-                "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}, fmTeardown=${prefs.replyToAudioChangeModes}) | " +
+                "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}, fmTeardown=${prefs.replyToAudioChangeModes}, " +
+                "spotifyConnect=${prefs.spotifyConnectEnabled}/${prefs.spotifyDeviceName}) | " +
                 "Auto-spajanje=${prefs.autoConnectOnOpen} | RFCOMM=${rfcommMode.labelHr} | MFi=${mfiMode.labelHr}",
         )
+
+        if (prefs.carPlayAudioEnabled && prefs.spotifyConnectEnabled && videoSource == ProbePrefs.VideoSourceMode.SCREEN_MIRROR) {
+            spotifyManager.startForCarPlaySession()
+        } else {
+            spotifyManager.stopLocalPreviewOnly()
+        }
 
         _state.value = ProbeSessionState(
             isRunning = true,
@@ -214,6 +223,7 @@ class ProbeOrchestrator(
             selectedTargetMac = target?.address,
         )
         if (!started) {
+            spotifyManager.stop()
             _state.update {
                 it.copy(
                     isRunning = false,
@@ -252,6 +262,12 @@ class ProbeOrchestrator(
             "WIFI",
             "Ručni test spajanja: SSID=\"$ssid\", sigurnost=${securityType.labelHr}, BT MAC mobitela=${prefs.phoneBluetoothMac}",
         )
+
+        if (prefs.carPlayAudioEnabled && prefs.spotifyConnectEnabled && prefs.videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR) {
+            spotifyManager.startForCarPlaySession()
+        } else {
+            spotifyManager.stopLocalPreviewOnly()
+        }
 
         val cfg = Iap2Parsers.WifiConfiguration(
             ssid = ssid,
@@ -321,7 +337,7 @@ class ProbeOrchestrator(
 
     /**
      * Immediately stops all active sockets, mDNS registrations/browsers, Wi-Fi request,
-     * MediaProjection capture, and AirPlay probe threads with zero leftover background work.
+     * MediaProjection capture, Spotify Connect receiver, and AirPlay probe threads with zero leftover background work.
      */
     @Synchronized
     fun stop() {
@@ -334,6 +350,7 @@ class ProbeOrchestrator(
         pendingForegroundWifi.set(null)
         carPlayRtspSession.stop()
         videoSessionRunning.set(false)
+        spotifyManager.stop()
         if (releaseProjection) {
             screenCaptureManager.stopAndReleaseAll()
         }
@@ -833,6 +850,7 @@ class ProbeOrchestrator(
                     initialMirrorConfig = initialMirrorConfig,
                     audioEnabled = audioEnabled,
                     mutePhoneSpeaker = mutePhoneSpeaker,
+                    spotifyManager = if (audioEnabled && prefs.spotifyConnectEnabled) spotifyManager else null,
                     onStageUpdate = { stageHr ->
                         if (sessionGen.get() != gen) return@runSession
                         _state.update {

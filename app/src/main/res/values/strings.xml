@@ -34,7 +34,22 @@
     <string name="accessibility_restricted_tip">Samsung Android 13–17: ako je prekidač siv, prvo klikni Info → ⋮ (gore desno) → Dopusti ograničene postavke.</string>
     <string name="switch_carplay_audio">Zvuk aplikacija na BMW zvučnike (CarPlay Wi-Fi)</string>
     <string name="switch_mute_phone_audio">Utišaj zvučnik mobitela dok svira u BMW-u</string>
-    <string name="audio_capture_hint">Glazba/radio (TuneIn, NewPipe, YouTube) idu na BMW zvučnike bez eha. Kad na BMW-u prebaciš na FM radio, aplikacija pauzira glazbu i vraća glasnoću mobitela za Google Karte. Spotify DRM blokira hvatanje zvuka na Androidu bez root-a.</string>
+    <string name="audio_capture_hint">Glazba/radio (TuneIn, NewPipe, YouTube) idu na BMW zvučnike bez eha. Za Spotify uključi Spotify Connect ispod i u Spotify aplikaciji odaberi \"CarPlay Audio\".</string>
+
+    <!-- Phase 5 Embedded Spotify Connect (librespot) -->
+    <string name="spotify_section_title">Spotify Connect (CarPlay Audio)</string>
+    <string name="switch_spotify_connect">Ugrađeni Spotify Connect prijemnik (zaobilazi DRM)</string>
+    <string name="spotify_hint">Poveži Spotify Premium račun jednom (ili putem lokalnog Wi-Fi-ja). U autu u službenoj Spotify aplikaciji klikni ikonu uređaja i odaberi \"CarPlay Audio\" — zvuk ide ravno na BMW zvučnike!</string>
+    <string name="btn_spotify_pair">Poveži Spotify račun</string>
+    <string name="btn_spotify_open_pair">Otvori spotify.com/pair</string>
+    <string name="btn_spotify_copy_code">Kopiraj kod</string>
+    <string name="btn_spotify_home_test">Testiraj kod kuće</string>
+    <string name="btn_spotify_home_test_stop">Zaustavi test</string>
+    <string name="btn_spotify_logout">Odjavi</string>
+    <string name="btn_spotify_rename">Naziv uređaja</string>
+    <string name="dialog_spotify_rename_title">Naziv Spotify Connect uređaja</string>
+    <string name="hint_spotify_device_name">npr. CarPlay Audio ili BMW X1</string>
+
     <string name="switch_auto_connect">Automatski spoji pri otvaranju (1 klik / Samsung Rutine)</string>
 
     <!-- Settings card -->

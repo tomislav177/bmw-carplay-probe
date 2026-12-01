@@ -13,3 +13,6 @@ captures/
 *.class
 .DS_Store
 Thumbs.db
+rust/spotify-connect-jni/target/
+app/src/main/jniLibs/
+

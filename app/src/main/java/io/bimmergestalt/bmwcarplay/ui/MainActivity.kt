@@ -60,6 +60,7 @@ import io.bimmergestalt.bmwcarplay.mirror.MirrorLayoutMode
 import io.bimmergestalt.bmwcarplay.mirror.ScreenCaptureManager
 import io.bimmergestalt.bmwcarplay.service.ProbeForegroundService
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState
+import io.bimmergestalt.bmwcarplay.spotify.SpotifyConnectState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
@@ -169,7 +170,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         app = application as ProbeApp
         binding.txtHeaderSubtitle.text =
-            "Faza 4B · v${BuildConfig.VERSION_NAME} · Zrcaljenje + CarPlay Dock + Zvuk (HU_ENTRYNAV2)"
+            "v${BuildConfig.VERSION_NAME} · Zrcaljenje + Dock + Zvuk + Spotify Connect (HU_ENTRYNAV2)"
         if (!app.orchestrator.state.value.isRunning) {
             CarPlayAudioSender.VolumeRestorer.restoreIfNeeded(
                 context = this,
@@ -182,6 +183,7 @@ class MainActivity : AppCompatActivity() {
 
         setupStepViews()
         setupMirrorAndDockCardUi()
+        setupSpotifyConnectUi()
         setupSettingsUi()
         setupActionButtons()
         setupLogAutoFollow()
@@ -215,12 +217,21 @@ class MainActivity : AppCompatActivity() {
         )
         refreshDockSlotsUi()
         updateMirrorGeometryPreview()
+        app.spotifyManager.refreshStoredCredentialsFlag()
         app.orchestrator.setActivityForeground(true)
     }
 
     override fun onPause() {
         app.orchestrator.setActivityForeground(false)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && !app.orchestrator.state.value.isRunning) {
+            // Zero idle battery drain: stop standalone home test or pairing engine when activity finishes
+            app.spotifyManager.stopAsync()
+        }
+        super.onDestroy()
     }
 
     private fun setupLogAutoFollow() {
@@ -415,9 +426,134 @@ class MainActivity : AppCompatActivity() {
         val vis = if (audioEnabled) View.VISIBLE else View.GONE
         binding.switchMutePhoneAudio.visibility = vis
         binding.txtAudioHint.visibility = vis
+        binding.layoutSpotifyConnectBox.visibility = vis
         if (!audioEnabled) {
             binding.txtAudioWarning.visibility = View.GONE
         }
+    }
+
+    private fun setupSpotifyConnectUi() {
+        binding.switchSpotifyConnect.isChecked = app.prefs.spotifyConnectEnabled
+        binding.switchSpotifyConnect.setOnCheckedChangeListener { _, checked ->
+            app.prefs.spotifyConnectEnabled = checked
+            Toast.makeText(
+                this,
+                if (checked) {
+                    "Spotify Connect uključen — u BMW-u u Spotifyju odaberi \"${app.prefs.spotifyDeviceName}\""
+                } else {
+                    "Spotify Connect isključen"
+                },
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+
+        binding.btnSpotifyRename.setOnClickListener {
+            showSpotifyRenameDialog()
+        }
+
+        binding.btnSpotifyPair.setOnClickListener {
+            val st = app.spotifyManager.state.value
+            if (st.pairCode != null) {
+                app.spotifyManager.cancelAccountPairing()
+                if (!app.orchestrator.state.value.isRunning && !st.localPreviewActive) {
+                    lifecycleScope.launch(Dispatchers.IO) { app.spotifyManager.stop() }
+                }
+            } else {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    app.spotifyManager.startAccountPairing()
+                }
+            }
+        }
+
+        binding.btnSpotifyOpenPair.setOnClickListener {
+            val url = app.spotifyManager.state.value.pairUrl ?: return@setOnClickListener
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            }.onFailure {
+                Toast.makeText(this, "Otvori u pregledniku: $url", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        binding.btnSpotifyCopyCode.setOnClickListener {
+            val code = app.spotifyManager.state.value.pairCode ?: return@setOnClickListener
+            copyToClipboard("Spotify Pair kod", code)
+            Toast.makeText(this, "Kod $code kopiran", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnSpotifyHomeTest.setOnClickListener {
+            if (app.orchestrator.state.value.isRunning) {
+                Toast.makeText(this, "BMW CarPlay sesija je već aktivna — zvuk ide na BMW zvučnike", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val st = app.spotifyManager.state.value
+            if (st.localPreviewActive) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    app.spotifyManager.stop()
+                }
+            } else {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val ok = app.spotifyManager.startLocalPreviewTest()
+                    withContext(Dispatchers.Main) {
+                        if (ok) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Kućni test pokrenut — u Spotifyju odaberi \"${app.prefs.spotifyDeviceName}\"",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Pokretanje kućnog Spotify testa nije uspjelo (vidi log)",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                }
+            }
+        }
+
+        binding.btnSpotifyLogout.setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Odjava Spotify računa")
+                .setMessage("Obrisati spremljene Spotify Connect podatke? Morat ćeš ponovno povezati račun prije idućeg slušanja.")
+                .setPositiveButton("Odjavi") { _, _ ->
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        app.spotifyManager.logoutAndClearCredentials()
+                    }
+                    Toast.makeText(this, "Spotify račun odjavljen", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show()
+        }
+    }
+
+    private fun showSpotifyRenameDialog() {
+        val edit = EditText(this).apply {
+            hint = getString(R.string.hint_spotify_device_name)
+            setText(app.prefs.spotifyDeviceName)
+            isSingleLine = true
+            setSelection(text.length)
+        }
+        val pad = (18 * resources.displayMetrics.density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+            addView(edit)
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_spotify_rename_title)
+            .setView(container)
+            .setPositiveButton("Spremi") { _, _ ->
+                app.prefs.spotifyDeviceName = edit.text?.toString().orEmpty()
+                app.spotifyManager.refreshStoredCredentialsFlag()
+                Toast.makeText(
+                    this,
+                    "Naziv spremljen: \"${app.prefs.spotifyDeviceName}\" (vrijedi od idućeg pokretanja)",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            .setNegativeButton(R.string.btn_cancel, null)
+            .show()
     }
 
     private fun updateMirrorControlsVisibility(sourceMode: ProbePrefs.VideoSourceMode) {
@@ -874,6 +1010,9 @@ class MainActivity : AppCompatActivity() {
                     app.orchestrator.state.collect { renderState(it) }
                 }
                 launch {
+                    app.spotifyManager.state.collect { renderSpotifyState(it) }
+                }
+                launch {
                     combine(
                         BmwTouchAccessibilityService.isActive,
                         BmwTouchAccessibilityService.canPerformGestures,
@@ -988,6 +1127,78 @@ class MainActivity : AppCompatActivity() {
         } else {
             binding.txtAudioWarning.visibility = View.GONE
         }
+
+        renderSpotifyState(app.spotifyManager.state.value)
+    }
+
+    private fun renderSpotifyState(st: SpotifyConnectState) {
+        val carPlayRunning = app.orchestrator.state.value.isRunning
+
+        val statusText = when {
+            !st.isLibraryLoaded -> "✗ Nativna Spotify knjižnica nije učitana (${st.libraryLoadError ?: "nedostaje .so"})"
+            st.connectionState == SpotifyConnectState.ConnectionState.CONNECTED -> {
+                val userPart = st.username?.let { " ($it)" }.orEmpty()
+                "✓ Spojen$userPart · Vidljiv u Spotifyju kao \"${st.deviceName}\""
+            }
+            st.connectionState == SpotifyConnectState.ConnectionState.CONNECTING -> "⏳ ${st.statusDetailHr}"
+            st.connectionState == SpotifyConnectState.ConnectionState.WAITING_PAIR -> "🔑 ${st.statusDetailHr}"
+            st.connectionState == SpotifyConnectState.ConnectionState.DISCOVERABLE -> {
+                val portInfo = if (st.zeroconfActive && st.zeroconfPort > 0) " (mDNS :${st.zeroconfPort})" else ""
+                "📡 Čekam Spotify povezivanje$portInfo · \"${st.deviceName}\""
+            }
+            st.connectionState == SpotifyConnectState.ConnectionState.ERROR -> "✗ ${st.statusDetailHr}"
+            st.hasStoredCredentials -> "✓ Račun spremljen · Uređaj \"${st.deviceName}\" (pokreće se uz CarPlay)"
+            else -> "Račun nije povezan · Klikni \"Poveži Spotify račun\" (jednokratno)"
+        }
+        binding.txtSpotifyStatus.text = statusText
+        val statusColor = when {
+            !st.isLibraryLoaded || st.connectionState == SpotifyConnectState.ConnectionState.ERROR -> R.color.status_error
+            st.connectionState == SpotifyConnectState.ConnectionState.CONNECTED || st.hasStoredCredentials -> R.color.status_success
+            st.connectionState == SpotifyConnectState.ConnectionState.CONNECTING ||
+                st.connectionState == SpotifyConnectState.ConnectionState.WAITING_PAIR -> R.color.status_running
+            else -> R.color.bmw_blue_dark
+        }
+        binding.txtSpotifyStatus.setTextColor(ContextCompat.getColor(this, statusColor))
+
+        val nowPlaying = st.nowPlayingLabel
+        if (st.isRunning && (st.isPlaying || nowPlaying != null || st.localPreviewActive)) {
+            binding.txtSpotifyNowPlaying.visibility = View.VISIBLE
+            val icon = if (st.isPlaying) "▶" else "⏸"
+            val trackPart = nowPlaying ?: "Čekam da u Spotifyju odabereš \"${st.deviceName}\"..."
+            val statsPart = if (st.localPreviewActive && st.pcmPacketsRead > 0L) {
+                " · PCM ${st.pcmPacketsRead} pak. (peak ${st.lastPcmPeak})"
+            } else {
+                ""
+            }
+            binding.txtSpotifyNowPlaying.text = "$icon $trackPart$statsPart"
+        } else if (!st.pairMessageHr.isNullOrBlank()) {
+            binding.txtSpotifyNowPlaying.visibility = View.VISIBLE
+            binding.txtSpotifyNowPlaying.text = st.pairMessageHr
+        } else {
+            binding.txtSpotifyNowPlaying.visibility = View.GONE
+        }
+
+        if (!st.pairCode.isNullOrBlank() && !st.pairUrl.isNullOrBlank()) {
+            binding.layoutSpotifyPairBanner.visibility = View.VISIBLE
+            binding.txtSpotifyPairCode.text = "Kod za spotify.com/pair:  ${st.pairCode}"
+            binding.btnSpotifyPair.text = getString(R.string.btn_cancel)
+        } else {
+            binding.layoutSpotifyPairBanner.visibility = View.GONE
+            binding.btnSpotifyPair.text = if (st.hasStoredCredentials) {
+                "Ponovno poveži"
+            } else {
+                getString(R.string.btn_spotify_pair)
+            }
+        }
+
+        binding.btnSpotifyPair.isEnabled = st.isLibraryLoaded
+        binding.btnSpotifyHomeTest.isEnabled = st.isLibraryLoaded && !carPlayRunning
+        binding.btnSpotifyHomeTest.text = if (st.localPreviewActive) {
+            getString(R.string.btn_spotify_home_test_stop)
+        } else {
+            getString(R.string.btn_spotify_home_test)
+        }
+        binding.btnSpotifyLogout.visibility = if (st.hasStoredCredentials) View.VISIBLE else View.GONE
     }
 
     private fun updateMacBadge(rawMac: String) {

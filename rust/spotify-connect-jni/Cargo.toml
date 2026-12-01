@@ -1,0 +1,32 @@
+[package]
+name = "bmw_spotify_connect"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Embedded Spotify Connect receiver (librespot) JNI bridge for BMW CarPlay Probe"
+
+[lib]
+name = "bmw_spotify_connect"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+librespot-core = { git = "https://github.com/librespot-org/librespot.git", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-connect = { git = "https://github.com/librespot-org/librespot.git", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-discovery = { git = "https://github.com/librespot-org/librespot.git", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots", "with-libmdns"] }
+librespot-metadata = { git = "https://github.com/librespot-org/librespot.git", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-oauth = { git = "https://github.com/librespot-org/librespot.git", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-playback = { git = "https://github.com/librespot-org/librespot.git", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+
+futures-util = "0.3"
+hex = "0.4"
+jni = "0.21"
+log = "0.4"
+sha1 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
