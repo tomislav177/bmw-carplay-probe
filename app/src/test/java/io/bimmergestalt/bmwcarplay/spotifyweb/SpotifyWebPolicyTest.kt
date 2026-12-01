@@ -138,6 +138,8 @@ class SpotifyWebPolicyTest {
         assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.NEXT).contains("control-button-skip-forward"))
         assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.PREV).contains("control-button-skip-back"))
         assertTrue(SpotifyWebPolicy.JS_FORCE_DESKTOP_VIEWPORT.contains("width=1024"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("HTMLMediaElement.prototype.play"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("playback-position"))
     }
 
     @Test

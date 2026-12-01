@@ -410,6 +410,7 @@ class SpotifyWebPlayerHost(
                     super.onPageCommitVisible(view, url)
                     if (SpotifyWebPolicy.isSpotifyWebOrigin(url)) {
                         view?.evaluateJavascript(SpotifyWebPolicy.JS_FORCE_DESKTOP_VIEWPORT, null)
+                        view?.evaluateJavascript(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER, null)
                     }
                 }
 

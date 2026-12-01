@@ -107,4 +107,35 @@ class CarPlayAudioRetakePolicyTest {
             ),
         )
     }
+
+    @Test
+    fun recentMediaBeforeFocusLoss_matchesChromiumSpotifyWebReverseOrder() {
+        // Reproduces session_20261201_200336_1.log:
+        // FM at 10_000, aktivanMedij=true at 16_024, AUDIOFOCUS_LOSS 133ms later at 16_157
+        assertTrue(
+            CarPlayAudioSender.hasRecentMediaBeforeFocusLoss(
+                nowMs = 16_157L,
+                lastMediaActiveSeenAtMs = 16_024L,
+                carTookAudioAtMs = 10_000L,
+            ),
+        )
+
+        // Stale media seen right as FM was pressed (<1.5s settle) must NOT match
+        assertFalse(
+            CarPlayAudioSender.hasRecentMediaBeforeFocusLoss(
+                nowMs = 11_500L,
+                lastMediaActiveSeenAtMs = 10_500L,
+                carTookAudioAtMs = 10_000L,
+            ),
+        )
+
+        // Old media seen >2.5s before AUDIOFOCUS_LOSS must NOT match
+        assertFalse(
+            CarPlayAudioSender.hasRecentMediaBeforeFocusLoss(
+                nowMs = 20_000L,
+                lastMediaActiveSeenAtMs = 16_000L,
+                carTookAudioAtMs = 10_000L,
+            ),
+        )
+    }
 }

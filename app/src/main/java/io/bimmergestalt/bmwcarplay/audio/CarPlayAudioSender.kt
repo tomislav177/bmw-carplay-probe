@@ -80,6 +80,7 @@ class CarPlayAudioSender(
         private const val VOLUME_DOUBLE_PRESS_WINDOW_MS = 3_000L
         // Internet radio players (e.g. TuneIn on 5G) often buffer 2–6s between AUDIOFOCUS_GAIN and AudioTrack start
         private const val FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS = 10_000L
+        internal const val RECENT_MEDIA_BEFORE_FOCUS_LOSS_MS = 2_500L
         private const val FOCUS_REARM_GRACE_MS = 150L
         internal const val FM_TAKE_SETTLE_MS = 1_500L
         internal const val FALLBACK_RETAKE_COOLDOWN_MS = 3_000L
@@ -87,6 +88,25 @@ class CarPlayAudioSender(
         private const val TRANSPORT_JOIN_TIMEOUT_MS = 400L
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+
+        /**
+         * Matches players (such as Chromium WebView / Spotify Web) that create/start their
+         * `USAGE_MEDIA` AudioTrack slightly BEFORE `AUDIOFOCUS_LOSS` arrives on the main looper
+         * (observed in `session_20261201_200336_1.log`: `aktivanMedij=true` at 20:05:35.262,
+         * `AUDIOFOCUS_LOSS` 133 ms later at 20:05:35.395).
+         */
+        internal fun hasRecentMediaBeforeFocusLoss(
+            nowMs: Long,
+            lastMediaActiveSeenAtMs: Long,
+            carTookAudioAtMs: Long,
+            recentWindowMs: Long = RECENT_MEDIA_BEFORE_FOCUS_LOSS_MS,
+            settleMs: Long = FM_TAKE_SETTLE_MS,
+        ): Boolean {
+            if (lastMediaActiveSeenAtMs <= 0L) return false
+            if (carTookAudioAtMs > 0L && (lastMediaActiveSeenAtMs - carTookAudioAtMs) < settleMs) return false
+            val ageMs = nowMs - lastMediaActiveSeenAtMs
+            return ageMs in 0L..recentWindowMs
+        }
 
         /**
          * Safety net against permanent FM-retake deadlock: if our guard `AUDIOFOCUS_GAIN` was
@@ -153,6 +173,7 @@ class CarPlayAudioSender(
     private val lastVolumeKeyPressMs = AtomicLong(0L)
     private val focusLossRetakeDeadlineMs = AtomicLong(0L)
     private val carTookAudioAtMs = AtomicLong(0L)
+    private val lastMediaActiveSeenAtMs = AtomicLong(0L)
     private val lastFallbackRetakeAtMs = AtomicLong(0L)
     private val assistantLogCount = AtomicInteger(0)
 
@@ -214,14 +235,26 @@ class CarPlayAudioSender(
         }
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS && carOwnsAudio.get()) {
             holdingPauseFocus.set(false)
-            val deadline = SystemClock.uptimeMillis() + FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS
+            val nowMs = SystemClock.uptimeMillis()
+            val deadline = nowMs + FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS
             focusLossRetakeDeadlineMs.set(deadline)
+            val recentMedia = hasRecentMediaBeforeFocusLoss(
+                nowMs = nowMs,
+                lastMediaActiveSeenAtMs = lastMediaActiveSeenAtMs.get(),
+                carTookAudioAtMs = carTookAudioAtMs.get(),
+            )
             logger.log(
                 "AUDIO",
-                "Detektiran trajni AUDIOFOCUS_LOSS dok BMW drži zvuk (FM) — čekam potvrdu aktivnog medija (${FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS / 1000}s prozor) za povrat CarPlay zvuka",
+                "Detektiran trajni AUDIOFOCUS_LOSS dok BMW drži zvuk (FM) — " +
+                    if (activeMediaPlayerPresent.get() || recentMedia) {
+                        "aktivni medij već potvrđen (prethodno=${nowMs - lastMediaActiveSeenAtMs.get()}ms) — odmah vraćam CarPlay zvuk!"
+                    } else {
+                        "čekam potvrdu aktivnog medija (${FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS / 1000}s prozor) za povrat CarPlay zvuka"
+                    },
             )
-            // If playback callback already saw an active media player, trigger immediately
-            if (activeMediaPlayerPresent.get()) {
+            // Match both active media right now AND Chromium/WebView media that started just before AUDIOFOCUS_LOSS
+            if (activeMediaPlayerPresent.get() || recentMedia) {
+                lastMediaActiveSeenAtMs.set(0L)
                 maybeTriggerConfirmedRetake()
             } else {
                 // If no media starts within 10s, silently re-arm guard AudioFocus so future Play never deadlocks
@@ -272,6 +305,7 @@ class CarPlayAudioSender(
         carOwnsAudio.set(true)
         carTookAudioAtMs.set(SystemClock.uptimeMillis())
         focusLossRetakeDeadlineMs.set(0L)
+        lastMediaActiveSeenAtMs.set(0L)
         cancelPendingFocusRearm()
         cancelPendingAssistantRemute()
         assistantActive.set(false)
@@ -305,6 +339,7 @@ class CarPlayAudioSender(
     fun onCarPlayRegainedMainAudio() {
         carOwnsAudio.set(false)
         focusLossRetakeDeadlineMs.set(0L)
+        lastMediaActiveSeenAtMs.set(0L)
         cancelPendingFocusRearm()
         abandonPauseFocus()
         synchronized(muteLock) {
@@ -373,6 +408,7 @@ class CarPlayAudioSender(
         volumeGuardDisabledForSession.set(false)
         focusLossRetakeDeadlineMs.set(0L)
         carTookAudioAtMs.set(0L)
+        lastMediaActiveSeenAtMs.set(0L)
         lastFallbackRetakeAtMs.set(0L)
         lastVolumeKeyPressMs.set(0L)
         assistantLogCount.set(0)
@@ -911,9 +947,10 @@ class CarPlayAudioSender(
                 }
 
                 if (hasMedia && carOwnsAudio.get()) {
+                    val nowMs = SystemClock.uptimeMillis()
+                    lastMediaActiveSeenAtMs.set(nowMs)
                     val triggeredByFocusLoss = maybeTriggerConfirmedRetake()
                     if (!triggeredByFocusLoss) {
-                        val nowMs = SystemClock.uptimeMillis()
                         if (shouldTriggerFallbackMediaRetake(
                                 carOwnsAudio = true,
                                 holdingPauseFocus = holdingPauseFocus.get(),
