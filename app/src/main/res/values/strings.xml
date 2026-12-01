@@ -57,7 +57,7 @@
     <string name="switch_outbound_client">Opcionalni odlazni BT klijent (blagi pokušaj prema BMW-u)</string>
     <string name="switch_full_hex">Prikaži puni HEX ispis u logu</string>
     <string name="switch_keep_screen_on">Zadrži ekran uključenim (Keep screen on)</string>
-    <string name="switch_reply_audio_change_modes">Eksperimentalno: potvrdi BMW-u (modesChanged) kad preuzme zvuk</string>
+    <string name="switch_reply_audio_change_modes">Čista predaja zvuka BMW FM radiju (TEARDOWN + modesChanged)</string>
     <string name="btn_manual_wifi_test">Ručni test BMW Wi-Fi / AirPlay</string>
 
     <!-- First pairing helper card -->

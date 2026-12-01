@@ -226,6 +226,24 @@ object CarPlayAudioNegotiator {
     }
 
     /**
+     * Builds an RTSP `TEARDOWN` binary plist body that closes ONLY the specified audio stream
+     * (e.g. `type=102` or `type=100`) while keeping the CarPlay screen stream (`type=110`) and
+     * control session alive. Never emits an empty dictionary `{}` (which would terminate the
+     * entire CarPlay session on AirTunes receivers).
+     */
+    fun buildTeardownRequestBody(
+        streamType: Long,
+        streamConnectionId: Long? = null,
+    ): ByteArray {
+        require(streamType > 0L) { "streamType must be positive: $streamType" }
+        val streamDict = linkedMapOf<String, Any?>("type" to streamType)
+        if (streamConnectionId != null && streamConnectionId > 0L) {
+            streamDict["streamConnectionID"] = streamConnectionId
+        }
+        return BinaryPlist.encode(linkedMapOf("streams" to listOf(streamDict)))
+    }
+
+    /**
      * Parses the receiver's RTSP `SETUP` response bplist to extract UDP `dataPort` and `controlPort`.
      */
     fun parseSetupResponse(

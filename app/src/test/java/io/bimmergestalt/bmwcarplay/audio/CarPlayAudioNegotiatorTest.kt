@@ -131,4 +131,32 @@ class CarPlayAudioNegotiatorTest {
         )
         assertNull(CarPlayAudioNegotiator.parseSetupResponse(errBody, 102L, 4242L))
     }
+
+    @Test
+    fun buildsAudioOnlyTeardownBplistWithOptionalConnectionId() {
+        val baseBytes = CarPlayAudioNegotiator.buildTeardownRequestBody(
+            streamType = CarPlayAudioNegotiator.STREAM_TYPE_MAIN_HIGH_AUDIO,
+            streamConnectionId = null,
+        )
+        val baseMap = BinaryPlist.parse(baseBytes) as Map<*, *>
+        val baseStreams = baseMap["streams"] as List<*>
+        assertEquals(1, baseStreams.size)
+        val baseEntry = baseStreams[0] as Map<*, *>
+        assertEquals(102L, baseEntry["type"])
+        assertNull(baseEntry["streamConnectionID"])
+
+        val withConnBytes = CarPlayAudioNegotiator.buildTeardownRequestBody(
+            streamType = CarPlayAudioNegotiator.STREAM_TYPE_MAIN_HIGH_AUDIO,
+            streamConnectionId = 123456789L,
+        )
+        val withConnMap = BinaryPlist.parse(withConnBytes) as Map<*, *>
+        val withConnEntry = (withConnMap["streams"] as List<*>)[0] as Map<*, *>
+        assertEquals(102L, withConnEntry["type"])
+        assertEquals(123456789L, withConnEntry["streamConnectionID"])
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsNonPositiveStreamTypeInTeardown() {
+        CarPlayAudioNegotiator.buildTeardownRequestBody(streamType = 0L)
+    }
 }

@@ -49,6 +49,14 @@ class AirPlayInfoClient(
         private const val MDNS_GRACE_BEFORE_GATEWAY_FALLBACK_MS = 5_000L
         private const val RETRY_INTERVAL_MS = 2_000L
         private const val TOTAL_PROBE_WINDOW_MS = 45_000L
+
+        /**
+         * Stable sort placing IPv4 addresses ahead of IPv6 addresses (e.g. link-local `fe80::...`)
+         * while preserving arrival recency within each address family. Eliminates the 2.5 s TCP
+         * connect timeout wasted when mDNS announces both IPv6 and IPv4 for BMW `HU_ENTRYNAV2`.
+         */
+        fun sortCandidatesIpv4First(list: List<EndpointCandidate>): List<EndpointCandidate> =
+            list.sortedBy { if (it.host.contains(':')) 1 else 0 }
     }
 
     private val candidates = CopyOnWriteArrayList<EndpointCandidate>()
@@ -129,7 +137,7 @@ class AirPlayInfoClient(
                 }
             }
 
-            val snapshot = candidates.toList()
+            val snapshot = sortCandidatesIpv4First(candidates.toList())
             if (snapshot.isEmpty()) {
                 waitWithWakeup(500L)
                 continue

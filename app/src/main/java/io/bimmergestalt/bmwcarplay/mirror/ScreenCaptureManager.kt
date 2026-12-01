@@ -23,8 +23,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 3. On live portrait↔landscape rotation, executes an atomic SurfaceFlinger-safe rebind sequence:
  *    `vd.surface = null` → GL thread updates `SurfaceTexture.setDefaultBufferSize(newW, newH)` and
  *    creates a fresh `Surface(st)` → `vd.resize(newW, newH, dpi)` → `vd.surface = freshSurface`
- *    plus a 350 ms post-animation settle check, guaranteeing SurfaceFlinger recalculates its
- *    `DisplayDevice` projection cleanly with zero clipped/off-screen frames.
+ *    plus a 450 ms post-animation settle check, guaranteeing SurfaceFlinger recalculates its
+ *    `DisplayDevice` projection cleanly with zero clipped/off-screen or mid-animation tilted frames.
  * 4. Exposes [getActiveProjection] so Phase 4B `AudioPlaybackCapture` shares the exact same token.
  */
 class ScreenCaptureManager(
@@ -45,8 +45,9 @@ class ScreenCaptureManager(
     companion object {
         private const val MAX_CAPTURE_LONG_EDGE = 2560
         private const val VIRTUAL_DISPLAY_NAME = "BMWCarPlayMirror"
-        private const val ROTATION_DEBOUNCE_MS = 100L
-        private const val ROTATION_SETTLE_CHECK_MS = 350L
+        // Exceeds One UI's ~250ms rotation animation so VirtualDisplay rebind never freezes mid-tilt
+        private const val ROTATION_DEBOUNCE_MS = 280L
+        private const val ROTATION_SETTLE_CHECK_MS = 450L
 
         fun readPhoneDisplayMetrics(context: Context): PhoneDisplayMetrics {
             val dm = context.getSystemService(DisplayManager::class.java)

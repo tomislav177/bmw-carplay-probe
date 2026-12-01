@@ -63,9 +63,15 @@
    - **6 min 49 s neprekidnog zrcaljenja (`22.950+` H.264 okvira, 0 padova!)** uz aktivan 5G internet.
    - Potvrđen rad OEM CarPlay Docka (Google Karte, Spotify, TuneIn Pro, Telefon, `63% • Dodir OK`, sat), pokretanje aplikacija dodirom na BMW ekranu, povlačenje/pan Google Karti (`17` kontinuiranih dodirnih točaka) i tipka Početna (`GLOBAL_ACTION_HOME`).
    - Otkriven i dijagnosticiran povremeni Android 14–17 SurfaceFlinger bug kod `VirtualDisplay.resize()` pri rotaciji (stara projekcija `1080×2340` ostajala u novom `2340×1080` bufferu) te 120 Hz prebrzo slanje s S25 LTPO ekrana (120–150 fps prema 60 fps dekoderu).
-5. **FAZA 4B (`v0.5.0`) — CarPlay Wi-Fi zvuk aplikacija + ispravak rotacije zaslona (IMPLEMENTIRANO!)**:
-   - **Nativni CarPlay Wi-Fi zvuk (`audio/`)**: `CarPlayAudioNegotiator` čita `audioFormats`/`audioLatencies` iz kriptiranog `/info` (za BMW `HU_ENTRYNAV2`: `type=102/media`, `0x00C00000` = AAC-LC `48 kHz` / `44.1 kHz` stereo, `65 ms`), pregovara audio `SETUP` prije `RECORD`, hvata zvuk aplikacija preko `AudioPlaybackCapture` (`MediaProjection` + `RECORD_AUDIO`), hardverski kodira sirove `1024`-uzorčne AAC-LC okvire (`AacLcAudioEncoder`, `256 kbps`), kriptira ChaCha20-Poly1305 (`CarPlayAudioFraming`) i šalje preko `carNetwork` UDP RTP + `PT=0xD4` AudioSync na BMW zvučnike uz opcionalno utišavanje zvučnika mobitela i poštivanje BMW `changeModes` vlasništva zvuka.
-   - **Ispravak rotacije zaslona (`ScreenCaptureManager` + `MirrorDockGlRenderer`)**: atomski redoslijed `vd.surface = null` → GL `SurfaceTexture.setDefaultBufferSize` + novi `Surface` → `vd.resize` → `vd.surface = novi` + `onCapturedContentResize` (API 34+) + `350 ms` settle provjera + `Display.Mode`/rotacija + glatko ograničenje na `60 fps`.
+5. **FAZA 4B (`v0.5.0`–`v0.6.1`) — CarPlay Wi-Fi zvuk aplikacija + dinamička FM/TuneIn predaja zvuka (POTVRĐENO UŽIVO & AKTIVNO)**:
+   - **`v0.5.0`–`v0.5.1` (potvrđeno uživo u BMW X1 F48)**: Nativni `type=102/media` AAC-LC 48 kHz ChaCha20 UDP RTP + phase-locked `PT=0xD4` AudioSync radi stabilno i čisto bez pucanja na BMW zvučnicima (SmartTube, TuneIn, NewPipe). Uvedeno RTSP `CSeq` usklađivanje (`RtspMessageMatching`) i otpornost `/feedback` keep-alivea na prolazne timeout-ove.
+   - **`v0.6.0` (potvrđeno uživo u BMW X1 F48, `session_20261201_103231_1.log`)**:
+     - Sigurno utišavanje zvučnika mobitela (`ADJUST_MUTE` + sinkroni `commit()` na disk + crash recovery u `ProbeApp`), `AudioOwnershipStateMachine` (`take`/`untake`/`borrow`/`unborrow`), privremeno odutišavanje za `USAGE_ASSISTANT` (Google Asistent/Bixby), 2× čuvar tipke glasnoće i `DrmSilenceDetector` (Spotify/Netflix blokiraju `AudioPlaybackCapture` na Androidu bez root-a).
+     - Live test s `expModesReply=true` + pritiskom tipki FM1/FM2 dokazao je **točan uzrok pada CarPlay sesije na BMW `HU_ENTRYNAV2`**: nakon `changeModes (audio=1)` + `modesChanged (entity=2)` BMW je odgovorio `200 OK`, ali `/feedback` je i dalje vraćao `162 B` (audio stream `type=102` ostao otvoren bez RTP paketa!), pa je BMW nakon `3,34 s` srušio cijelu sesiju i automatski se ponovno spojio.
+   - **`v0.6.1` (aktualno)**:
+     - **Dinamički audio-only `RTSP TEARDOWN` + `modesChanged` kod FM prebacivanja (`audio=1`)**: FIFO `audioCtrlExecutor` odmah gasi `AudioRecord`/UDP transport (`suspendTransportForCarTake`), šalje `RTSP TEARDOWN { streams: [{ type: 102 }] }` (nikad prazni `{}`!), zatim šalje `modesChanged (mainScreen=entity 1, mainAudio=entity 2)` dok video `type=110` ostaje živ.
+     - **Automatski povrat zvuka kad krene TuneIn / SmartTube (`AUDIOFOCUS_LOSS` + `USAGE_MEDIA` unutar `10 s` prozora)** ili kad BMW pošalje `untake=2`: `modesChanged (mainAudio=take)` → svježi mid-session `RTSP SETUP type=102` (novi `connId` + ChaCha20 ključ, bez duplog `RECORD`) → `reattachTransportAndStart(...)` → prekidivih `1,2 s` potvrde prije utišavanja zvučnika mobitela.
+     - **Dodatni ciljani ispravci**: uklonjena nekorištena `[TTS-PROVJERA]` (korisnik izričito ne želi Google Maps TTS u aplikaciji), IPv4-first sortiranje u `AirPlayInfoClient` (`-2,5 s` pri spajanju), te duži One UI debounce (`280 ms` / `450 ms`) + `st.updateTexImage()` prije zamjene `Surface`-a protiv ~35° zamrzavanja slike pri rotaciji.
 
 ---
 
@@ -73,9 +79,9 @@
 
 ```text
 app/src/main/java/io/bimmergestalt/bmwcarplay/
-├── ProbeApp.kt                       # Globalni disk crash-logger + inicijalizacija zadanih dock ikona (0% u mirovanju)
+├── ProbeApp.kt                       # Globalni disk crash-logger + crash-safe povrat glasnoće + zadane dock ikone (0% u mirovanju)
 ├── config/
-│   └── ProbePrefs.kt                 # Postavke (BT MAC, ciljani BMW, izvor slike, raspored, dock L/D, rezanje G/D, 4 dock appa, CarPlay zvuk + utišavanje mobitela, auto-spajanje, MFi, RFCOMM, HomeKit Ed25519)
+│   └── ProbePrefs.kt                 # Postavke (BT MAC, ciljani BMW, izvor slike, raspored, dock L/D, rezanje G/D, 4 dock appa, CarPlay zvuk + utišavanje + FM TEARDOWN handoff, auto-spajanje, MFi, RFCOMM, HomeKit Ed25519)
 ├── diag/
 │   ├── DiagnosticLogger.kt           # Live log + automatsko spremanje filesDir/logs/session_*.log (zadnjih 10)
 │   └── HexDump.kt                    # Čitljiv HEX/ASCII ispis i sanitizacija NUL bajtova
@@ -105,13 +111,15 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │   ├── CarPlayDockLayout.kt          # Čista Kotlin geometrija i hit-testing za tanki (122px) i širi (240px) OEM dock
 │   ├── DockAppCatalog.kt             # Popis instaliranih aplikacija, pametni S25 prijedlozi, ikone i BAL-sigurno pokretanje
 │   ├── CarPlayDockRenderer.kt        # Canvas crtanje tamnog OEM BMW/CarPlay docka (sat, baterija, 4 ikone, fokus, mediji, Natrag/Početna)
-│   ├── ScreenCaptureManager.kt       # Android 14–17 MediaProjection + atomski SurfaceFlinger rebind pri rotaciji + token za AudioPlaybackCapture
-│   └── MirrorDockGlRenderer.kt       # EGL14/GLES20 hardverski kompozitor (OES zrcaljenje + 2D Dock + 60 fps pacing + live reload postavki)
+│   ├── ScreenCaptureManager.kt       # Android 14–17 MediaProjection + atomski SurfaceFlinger rebind (280/450ms One UI debounce) + token za AudioPlaybackCapture
+│   └── MirrorDockGlRenderer.kt       # EGL14/GLES20 hardverski kompozitor (OES zrcaljenje + 2D Dock + 60 fps pacing + updateTexImage drain + live reload)
 ├── audio/
-│   ├── CarPlayAudioNegotiator.kt     # Čisti Kotlin parser /info audioFormats/audioLatencies + RTSP SETUP (type=102 AAC-LC / type=100 PCM)
+│   ├── AudioOwnershipStateMachine.kt # Čisti Kotlin state machine (take/untake/borrow/unborrow, audioStreamOpen, TEARDOWN/SETUP, 1.2s potvrda bez mutinga)
+│   ├── DrmSilenceDetector.kt         # Detekcija tišine kod DRM aplikacija (Spotify/Netflix) dok je aktivna reprodukcija
+│   ├── CarPlayAudioNegotiator.kt     # Čisti Kotlin parser /info audioFormats/audioLatencies + RTSP SETUP i audio-only TEARDOWN builder
 │   ├── CarPlayAudioFraming.kt        # Čisti Kotlin ChaCha20-Poly1305 RTP audio okvir + 20B PT=0xD4 AudioSyncPacket + PCM peak metrika
 │   ├── AacLcAudioEncoder.kt          # MediaCodec PCM16-LE -> sirovi 1024-uzorčni AAC-LC okviri (256/192 kbps)
-│   └── CarPlayAudioSender.kt         # AudioPlaybackCapture -> AAC-LC/PCM UDP RTP + AudioSync na carNetwork + utišavanje/vraćanje zvučnika mobitela
+│   └── CarPlayAudioSender.kt         # AudioPlaybackCapture -> AAC-LC/PCM UDP RTP + phase-locked AudioSync + suspend/reattach transporta + siguran mute/focus/volume guard
 ├── input/
 │   ├── TouchGestureEngine.kt         # Čista Kotlin state-mašina za streaming continueStroke (tap, live drag, long-press, double-tap, watchdog)
 │   ├── BmwTouchAccessibilityService.kt # AccessibilityService (canPerformGestures, BAL-sigurno pokretanje appova, pasivno praćenje aktivne app)
@@ -121,7 +129,7 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │   ├── AirPlayFeatures.kt            # Parsiranje 64-bitnog features polja i detekcija bita 38 (HK_PAIRING)
 │   ├── CarPlayCtrlServer.kt          # TCP server + NSD oglašavanje _carplay-ctrl._tcp i _device-info._tcp
 │   ├── AirPlayMdnsBrowser.kt         # NSD otkrivanje _airplay._tcp vezano uz carNetwork (IPv4 + IPv6 link-local)
-│   ├── AirPlayInfoClient.kt          # Neenkriptirani RTSP GET /info + fallback na gateway:7000
+│   ├── AirPlayInfoClient.kt          # Neenkriptirani RTSP GET /info s IPv4-first sortiranjem + fallback na gateway:7000
 │   ├── crypto/
 │   │   ├── Tlv8Codec.kt              # Kodiranje i spajanje fragmentiranih TLV8 zapisa (>255 B)
 │   │   ├── AirPlayCrypto.kt          # ChaCha20-Poly1305, X25519, Ed25519, HKDF-SHA512, AES-128-CTR (BouncyCastle)
@@ -131,14 +139,15 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │   └── rtsp/
 │       ├── TimingServer.kt           # UDP NTP timing server (0xD2 -> 0xD3) na carNetwork
 │       ├── VirtualIap2Tunnel.kt      # Virtualni Wi-Fi iAP2 handoff preko iAPSendMessage (FIFO worker)
+│       ├── RtspMessageMatching.kt    # Čisti Kotlin CSeq usklađivač RTSP odgovora i politika /feedback timeout-a
 │       ├── CarPlayHidDecoder.kt      # Fleksibilni top-level/params hidSendReport ekstraktor + strukturirani BMW Touch/Knob/Media/Phone dekoder
-│       └── CarPlayRtspSession.kt     # Kompletan CarPlay RTSP + Event + MENU povratak + Audio SETUP/changeModes + 3x Keep-Alive + Video & Audio orkestrator
+│       └── CarPlayRtspSession.kt     # Kompletan CarPlay RTSP + Event + MENU povratak + dinamički audio TEARDOWN/SETUP + 3x Keep-Alive + Video & Audio orkestrator
 ├── video/
 │   ├── CarPlayVideoFraming.kt        # 128-bajtno zaglavlje (VideoConfig/VideoFrame/KeepAlive opcode=5), avcC, SPS level 40
 │   ├── CarPlayVideoSender.kt         # MediaCodec H.264 (6.5 Mbps, BT.709, B=0) -> ChaCha20 TCP dataPort
 │   └── TestPatternRenderer.kt        # Faza 2A dijagnostička slika (2 px obrub, gradijenti, Touch križić + iDrive)
 ├── session/
-│   ├── ProbeSessionState.kt          # Stanje 7 vizualnih koraka i MediaProjection status
+│   ├── ProbeSessionState.kt          # Stanje 7 vizualnih koraka, audio upozorenja i MediaProjection status
 │   └── ProbeOrchestrator.kt          # Orkestrator BT -> iAP2 -> Wi-Fi -> mDNS -> /info -> CarPlay Video, Mirror & Audio
 ├── service/
 │   └── ProbeForegroundService.kt     # ForegroundService (connectedDevice|mediaProjection), PARTIAL_WAKE_LOCK, gumb Zaustavi
@@ -159,7 +168,7 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 7. **Pozdravni burst i obavezno slanje `0x5702`**: Odmah nakon `0xAA05` i `0x1D02` šalje se pozdravni niz, zatim `0x5702` i `0x4300`.
 8. **Ne prekidati BT iAP2 kod Wi-Fi spajanja**: Bluetooth RFCOMM ostaje otvoren dok BMW sam ne završi Wi-Fi iAP2 handoff i sam ne zatvori BT.
 9. **NUL-padding u stringovima (`0x4301` IP adrese)**: Svi TLV stringovi brišu završne `0x00` bajtove.
-10. **Paralelni 5G internet + CarPlay Wi-Fi**: Nikada ne pozivati globalni `bindProcessToNetwork(carNetwork)` — umjesto toga svi CarPlay TCP/UDP socketi koriste izravno `carNetwork.socketFactory` / `carNetwork.bindSocket(...)`, pa 5G na Galaxy S25 ostaje 100% aktivan za Google Maps / Spotify tijekom cijele vožnje!
+10. **Paralelni 5G internet + CarPlay Wi-Fi (i Tailscale napomena)**: Nikada ne pozivati globalni `bindProcessToNetwork(carNetwork)` — umjesto toga svi CarPlay TCP/UDP socketi koriste izravno `carNetwork.socketFactory` / `carNetwork.bindSocket(...)`, pa 5G na Galaxy S25 ostaje 100% aktivan za Google Maps / TuneIn tijekom cijele vožnje! Ako korisnik koristi VPN (npr. Tailscale), BMW CarPlay Probe mora biti izuzet (split-tunnel) ili VPN ne smije preusmjeravati `172.16.222.0/28`.
 11. **BinaryPlist predznak portova**: Portovi `32768..65535` kodiraju se u 4 bajta (`0x12`), 1/2/4-bajtni integeri dekodiraju se bez predznaka, root objekt počinje na bajtu 8.
 12. **Prozor slanja `maxOut=5`**: `Iap2LinkEngine` strogo poštuje `maxOutgoingWindow()` (`pendingControlQueue`).
 13. **HFP/A2DP profili**: `BluetoothProfileGuard` odspaja HFP/A2DP samo prije pokretanja RFCOMM-a (nikad usred prihvaćene dolazne veze).
@@ -185,7 +194,14 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
     - **iDrive kotačić (`KnobDescriptor`, `uuid = ...15aa`, 4 bajta)**:
       - `[buttons (bit0=Klik, bit1=Home, bit2=Back)][X_s8][Y_s8][Wheel_s8]`
       - Potvrđeno iz loga: `LIJEVO` = `00 81 00 00` (`X=-127`), `DESNO` = `00 7F 00 00` (`X=+127`), `GORE` = `00 00 81 00` (`Y=-127`), `DOLJE` = `00 00 7F 00` (`Y=+127`), `KOTAČIĆ +2 ↻` = `00 00 00 02`, `OTPUŠTENO` = `00 00 00 00`!
-20. **Povratak iz BMW `MENU` natrag u CarPlay (`session_20261127_193530.log` L1290–L1487 — snimljeno uživo za Fazu 3A!)**:
+20. **Povratak iz BMW `MENU` natrag u CarPlay (`v0.3.0+`)**:
     - Kad vozač stisne `MENU`, BMW šalje `changeModes (reasonStr="eNOTIFICATION_URGENT", resourceID=1, transferType=3)` (privremeno posuđuje ekran, stream i dalje živi).
     - Kad se vozač vrati na `Apple CarPlay`, BMW šalje `changeModes (reasonStr="eNOTIFICATION_DONE", resourceID=1, transferType=4)` i zatim **`requestUI (params={ url: "" })`**.
-    - **Akcija za `v0.3.0`**: na `requestUI` i `changeModes (eNOTIFICATION_DONE)` odmah poslati `modesChanged (mainScreen=take)` + zatražiti svježi H.264 **IDR ključni okvir** (`requestKeyFrame()`) kako bi se slika vratila u milisekundi!
+    - Na `requestUI` i `changeModes (eNOTIFICATION_DONE)` odmah šaljemo `modesChanged` (uključujući `mainAudio` **samo** ako `!takenByCar`) + `requestKeyFrame()`.
+21. **Dinamičko upravljanje BMW audio streamom `type=102` (potvrđeno u `session_20261201_103231_1.log`, `v0.6.1`)**:
+    - Kad vozač na BMW-u pritisne FM tipke `1–8`, BMW šalje `changeModes (resourceID=2, transferType=1 / TAKE)`. Samo pauziranje UDP RTP paketa (čak i uz `modesChanged entity=2`) ostavlja audio stream `type=102` otvorenim (`/feedback` ostaje `162 B`), zbog čega BMW `HU_ENTRYNAV2` nakon `3,34 s` ruši cijelu CarPlay sesiju!
+    - Rješenje (`v0.6.1`): odmah zaustaviti `AudioRecord` + UDP utičnice, poslati **`RTSP TEARDOWN`** isključivo za audio stream (`{ streams: [{ type: 102 }] }`, NIKAD `{}`!), zatim `modesChanged (resourceID=1: entity=1, resourceID=2: entity=2)`. `/feedback` tada pada sa `162 B` na `0 B`, FM radio svira bez prekida, a video stream `110` ostaje aktivan!
+    - Kad korisnik kasnije pokrene TuneIn/SmartTube (`AUDIOFOCUS_LOSS` + `USAGE_MEDIA` unutar 10 s), šaljemo `modesChanged (mainAudio=take)` + svježi mid-session **`RTSP SETUP`** (`type=102`, novi `connId` + ChaCha20 ključ — bez drugog `RECORD`!), ponovno spajamo transport i tek nakon `1,2 s` bez protupreuzimanja utišavamo zvučnik mobitela.
+22. **Android bez root-a — audio ograničenja i korisničke preferencije**:
+    - `AudioPlaybackCapture` prihvaća samo `USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`; Spotify DRM blokira hvatanje; Google Karte koriste `USAGE_ASSISTANCE_NAVIGATION_GUIDANCE` (ne ide kroz `AudioPlaybackCapture`). Korisnik je izričito zatražio da **ne** ugrađujemo Google Maps TTS u aplikaciju.
+    - Kad je CarPlay zvuk isključen u aplikaciji (ili je predan BMW FM-u), drugi mobitel (npr. suprugin) može normalno biti spojen na BMW Bluetooth za glazbu i pozive dok naš S25 prikazuje Google Karte na CarPlay ekranu.

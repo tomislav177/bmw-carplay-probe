@@ -370,6 +370,8 @@ class MirrorDockGlRenderer(
         recomputeLayout()
 
         val st = captureSurfaceTexture ?: return null
+        // Drain any pending mid-rotation BufferQueue frame before detaching the old producer Surface
+        runCatching { st.updateTexImage() }
         val oldSurface = captureSurface
         captureSurface = null
         runCatching { oldSurface?.release() }

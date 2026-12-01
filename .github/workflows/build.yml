@@ -79,14 +79,15 @@ jobs:
           tag_name: latest_build
           name: BMW CarPlay Probe v${{ steps.ver.outputs.version }} (latest_build)
           body: |
-            Automatski izgrađeni Debug APK za **BMW CarPlay Probe v${{ steps.ver.outputs.version }} (Faza 4B — Zvuk aplikacija na BMW zvučnike + ispravak rotacije zaslona)**.
+            Automatski izgrađeni Debug APK za **BMW CarPlay Probe v${{ steps.ver.outputs.version }} (Faza 4B — Dinamička predaja zvuka BMW FM radiju + povrat na TuneIn/SmartTube)**.
 
             - `applicationId`: `io.bimmergestalt.bmwcarplay`
-            - **Novosti u `v0.5.0` (Faza 4B)**:
-              1. **Nativni CarPlay Wi-Fi zvuk aplikacija (`type=102` AAC-LC 48/44.1 kHz + `type=100` PCM fallback)**: hvata zvuk aplikacija (Google Karte, Waze, Spotify, TuneIn Pro, YouTube Music) preko Android `AudioPlaybackCapture`, kodira hardverski u sirovi AAC-LC (`1024` uzorka / okvir, `256 kbps`), kriptira ChaCha20-Poly1305 i šalje preko `carNetwork` UDP RTP + `PT=0xD4` AudioSync izravno na zvučnike BMW-a (`HU_ENTRYNAV2`)!
-              2. **Opcija utišavanja zvučnika mobitela** (uz automatsko vraćanje prethodne glasnoće po završetku) i poštivanje BMW `changeModes` preuzimanja/vraćanja zvuka (npr. parking senzori / radio).
-              3. **Ispravak povremenog bježanja slike pri rotaciji zaslona**: atomski SurfaceFlinger rebind (`vd.surface = null` → `SurfaceTexture.setDefaultBufferSize` + novi `Surface` → `vd.resize` → `vd.surface = novi` + `onCapturedContentResize` + 350 ms settle provjera) i glatko ograničenje na `60 fps` za 120 Hz zaslon Galaxy S25.
-              4. **Stalni potpis (`app/debug.keystore`)**: instalira se **direktno preko `v0.4.0` bez deinstalacije**!
+            - **Novosti u `v0.6.1`**:
+              1. **Čista predaja zvuka BMW FM/DAB radiju (tipke 1–8) bez pucanja CarPlay slike**: kad BMW pošalje `changeModes (audio=1/TAKE)`, aplikacija odmah zatvara `AudioRecord` i UDP utičnice, šalje `RTSP TEARDOWN { streams: [{ type: 102 }] }` (zatvara samo audio kanal, video `type=110` ostaje živ!) i potvrđuje `modesChanged (mainAudio=entity 2)` te pauzira medij i vraća glasnoću mobitela.
+              2. **Automatski povrat zvuka u BMW kad pokreneš TuneIn / SmartTube / NewPipe**: detektira trajni `AUDIOFOCUS_LOSS` + aktivni `USAGE_MEDIA` unutar 10 s buffering prozora, šalje `modesChanged (mainAudio=take)` + svježi mid-session `RTSP SETUP type=102`, i utišava zvučnik mobitela tek nakon 1,2 s potvrde bez protupreuzimanja BMW-a. Google Karte i Radarbot ne kradu FM radio.
+              3. **Brže spajanje (`-2,5 s`)**: `AirPlayInfoClient` uvijek prvo spaja IPv4 (`172.16.222.49`) prije link-local IPv6 (`fe80::...`).
+              4. **Ispravak zamrzavanja slike pod ~35° pri rotaciji mobitela**: duži One UI debounce (`280 ms` / `450 ms`) i pražnjenje `SurfaceTexture.updateTexImage()` prije zamjene `Surface`-a.
+              5. **Stalni potpis (`app/debug.keystore`)**: instalira se **direktno preko `v0.6.0` bez deinstalacije**!
             - Commit: `${{ github.sha }}`
           files: ${{ steps.ver.outputs.apk }}
           make_latest: true

@@ -59,7 +59,7 @@ class ProbePrefs(context: Context) {
         private const val KEY_MUTE_PHONE_SPEAKER = "carplay_audio_mute_phone_v1"
         private const val KEY_SAVED_MEDIA_VOLUME = "carplay_audio_saved_media_vol_v1"
         private const val KEY_VOLUME_MUTED_BY_APP = "carplay_audio_muted_by_app_v1"
-        private const val KEY_REPLY_AUDIO_CHANGE_MODES = "exp_reply_audio_change_modes_v1"
+        private const val KEY_REPLY_AUDIO_CHANGE_MODES = "audio_fm_handoff_teardown_v2"
         private const val PREFIX_MFI_SERIAL_OK = "mfi_ok_len_"
 
         private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
@@ -182,7 +182,7 @@ class ProbePrefs(context: Context) {
         }
 
     var replyToAudioChangeModes: Boolean
-        get() = prefs.getBoolean(KEY_REPLY_AUDIO_CHANGE_MODES, false)
+        get() = prefs.getBoolean(KEY_REPLY_AUDIO_CHANGE_MODES, true)
         set(value) {
             prefs.edit().putBoolean(KEY_REPLY_AUDIO_CHANGE_MODES, value).apply()
         }

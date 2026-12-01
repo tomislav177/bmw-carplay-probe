@@ -11,8 +11,8 @@ android {
         applicationId = "io.bimmergestalt.bmwcarplay"
         minSdk = 31
         targetSdk = 34
-        versionCode = 16
-        versionName = "0.6.0"
+        versionCode = 17
+        versionName = "0.6.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

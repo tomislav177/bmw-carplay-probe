@@ -6,7 +6,6 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.media.projection.MediaProjection
-import android.speech.tts.TextToSpeech
 import io.bimmergestalt.bmwcarplay.airplay.AirPlayInfoClient
 import io.bimmergestalt.bmwcarplay.airplay.AirPlayMdnsBrowser
 import io.bimmergestalt.bmwcarplay.airplay.CarPlayCtrlServer
@@ -36,7 +35,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.Collections
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -192,10 +190,9 @@ class ProbeOrchestrator(
             "BT MAC mobitela=$phoneMac | Ciljani auto=${target?.let { "${it.name} (${it.address})" } ?: "Automatski BMW*"} | " +
                 "Izvor=${videoSource.labelHr} | Raspored=${mirrorCfg.layoutMode.name} | Dock=${mirrorCfg.dockSide.name} | " +
                 "Rezanje=${mirrorCfg.cropTopPx}/${mirrorCfg.cropBottomPx}px | MediaProjection=${screenCaptureManager.hasActiveProjection()} | " +
-                "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}, expModesReply=${prefs.replyToAudioChangeModes}) | " +
+                "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}, fmTeardown=${prefs.replyToAudioChangeModes}) | " +
                 "Auto-spajanje=${prefs.autoConnectOnOpen} | RFCOMM=${rfcommMode.labelHr} | MFi=${mfiMode.labelHr}",
         )
-        logCroatianTtsAvailabilityOnce()
 
         _state.value = ProbeSessionState(
             isRunning = true,
@@ -953,59 +950,5 @@ class ProbeOrchestrator(
         return io.bimmergestalt.bmwcarplay.airplay.AirPlayFeatures
             .analyze("0x${featuresVal.toLong().toULong().toString(16)}")
             ?.phase2VerdictHr()
-    }
-
-    /**
-     * Zero-permission read-only diagnostic check for v0.6.1 planning: verifies whether Google TTS
-     * and Croatian (`hr-HR`) offline voice are present on this phone, then immediately releases TTS.
-     */
-    private fun logCroatianTtsAvailabilityOnce() {
-        runCatching {
-            val ref = AtomicReference<TextToSpeech?>(null)
-            val earlyStatus = AtomicReference<Int?>(null)
-            fun inspectAndShutdown(engine: TextToSpeech, status: Int) {
-                try {
-                    if (status == TextToSpeech.SUCCESS) {
-                        val hrLocale = Locale.forLanguageTag("hr-HR")
-                        val avail = engine.isLanguageAvailable(hrLocale)
-                        val availLabel = when (avail) {
-                            TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE -> "DOSTUPAN (varijanta)"
-                            TextToSpeech.LANG_COUNTRY_AVAILABLE -> "DOSTUPAN (hr-HR)"
-                            TextToSpeech.LANG_AVAILABLE -> "DOSTUPAN (hr)"
-                            TextToSpeech.LANG_MISSING_DATA -> "NEDOSTAJU PODACI (preuzmi glas)"
-                            TextToSpeech.LANG_NOT_SUPPORTED -> "NIJE PODRŽAN"
-                            else -> "code=$avail"
-                        }
-                        logger.log(
-                            "TTS-PROVJERA",
-                            "Google TTS (com.google.android.tts): hr-HR=$availLabel | zadaniEngine=${engine.defaultEngine}",
-                        )
-                    } else {
-                        logger.log("TTS-PROVJERA", "Google TTS inicijalizacija: status=$status")
-                    }
-                } finally {
-                    runCatching { engine.shutdown() }
-                }
-            }
-
-            val tts = TextToSpeech(
-                context.applicationContext,
-                { status ->
-                    val engine = ref.getAndSet(null)
-                    if (engine != null) {
-                        inspectAndShutdown(engine, status)
-                    } else {
-                        earlyStatus.set(status)
-                    }
-                },
-                "com.google.android.tts",
-            )
-            ref.set(tts)
-            earlyStatus.getAndSet(null)?.let { status ->
-                ref.getAndSet(null)?.let { engine -> inspectAndShutdown(engine, status) }
-            }
-        }.onFailure { e ->
-            logger.log("TTS-PROVJERA", "TTS provjera preskočena: ${e.message}")
-        }
     }
 }
