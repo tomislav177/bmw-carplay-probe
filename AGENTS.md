@@ -75,14 +75,15 @@
    - **`v1.0.0` (Produkcija — `main`)**:
      - **OEM redizajn CarPlay Docka (`CarPlayDockRenderer`)** bez promjene `122×480` / `240×480` omjera: uklonjen `Dodir OK`, dodan čist veći sat + vektorska baterija s munjom punjenja `⚡` (upozorenje `⚠ Dodir OFF` samo pri grešci), full-bleed squircle ikone bez dvostrukog okvira, carbon-obsidian gradijent i oštri vektorski Natrag/Početna gumbi.
      - **Automatski 1× tihi oporavak nakon `2,2 s`** ako BMW pošalje rani RTSP `EOF` pri ponovnom spajanju dok je Wi-Fi živ (`ProbeOrchestrator`), te prigušivanje ponavljajućeg `eNOTIFICATION_NO_USER_INPUT` spama u logu (`CarPlayRtspSession`).
-6. **FAZA 5 (`v1.1.0-spotify-web`, grana `feat/spotify-web-player`) — Ugrađeni službeni Spotify Web Player (`WebView` + Widevine EME → CarPlay Audio)**:
+6. **FAZA 5 (`v1.1.0-spotify-web`–`v1.1.1-spotify-web`, grana `feat/spotify-web-player`) — Ugrađeni službeni Spotify Web Player (`WebView` + Widevine EME → CarPlay Audio, 100 % POTVRĐENO UŽIVO U BMW X1 F48 ✓)**:
    - **Ključni nalazi živog testiranja na Galaxy S25 (Android 17) + BMW X1 F48**:
      - Službena Spotify Android aplikacija blokira `AudioPlaybackCapture` (`allowAudioPlaybackCapture="false"`).
      - Arhivirana grana `feat/spotify-connect` (`v1.1.1-spotify`, MIT Rust `librespot` JNI) uspješno se spaja, ali Spotify poslužitelji trajno odbijaju legacy eSDK v1 `audio_key` (`error audio key 0 1`) za novije račune (potvrđeno 19. 11. 2026., `librespot#1649`).
-     - **Potvrđeno uživo u BMW-u**: službeni `https://open.spotify.com` (Desktop način + službeni Widevine EME DRM) svira na korisnikovom računu i njegov zvuk **prolazi kroz `AudioPlaybackCapture` ravno na BMW zvučnike!**
+     - **Potvrđeno uživo u BMW-u**: ugrađeni službeni `https://open.spotify.com` (Desktop način + službeni Widevine EME DRM) svira čisto na BMW zvučnicima, a korisnik njime daljinski upravlja iz službene Spotify Android aplikacije (`Web Player (Chrome)`).
    - **Čista Android `WebView` implementacija (`spotifyweb/`)**:
-     - Desktop Linux Chrome User-Agent (bez `; wv` / `Mobile`), striktno odobrenje samo `RESOURCE_PROTECTED_MEDIA_ID` (službeni Widevine EME DRM), blokiranje `spotify:` / `intent:` preusmjeravanja (službeni Spotify app može ostati instaliran i čak daljinski upravljati `Web Player (Chrome)`!).
-     - Pozadinska reprodukcija dok su Google Karte na BMW zaslonu (`SpotifyWebPlayerHost` + `BackgroundAudioWebView` bez curenja Activityja), 1-klik ikona **Spotify Web (BMW zvuk)** u CarPlay Docku (`DockAppCatalog.PACKAGE_SPOTIFY_WEB`), automatska pauza pri BMW FM radiju i automatski povrat zvuka s FM-a pri Playu, pametno usmjeravanje tipki na volanu/Docku te potpuno uništavanje `WebView`-a pri gašenju (0,0% baterije u mirovanju).
+     - Desktop Linux Chrome User-Agent (bez `; wv` / `Mobile`), `<meta name="viewport" content="width=1024">` na `open.spotify.com`, striktno odobrenje samo `RESOURCE_PROTECTED_MEDIA_ID` (službeni Widevine EME DRM), blokiranje `spotify:` / `intent:` preusmjeravanja.
+     - **Opcijski prekidač `Automatski pokreni u pozadini kad se BMW spoji`** (`ProbePrefs.autoStartSpotifyWebOnConnect`, `v1.1.1-spotify-web`): čim se BMW CarPlay spoji (Korak 7), tiho pokreće `WebView` u nevidljivom ne-interaktivnom sidru (`NonInteractiveBgContainer` iza `MainActivity`) da se `Web Player (Chrome)` sam pojavi u službenom Spotify appu bez ručnog otvaranja, a pri gašenju sesije uništava `WebView` (0,0% baterije u mirovanju).
+     - Pozadinska reprodukcija dok su Google Karte na BMW zaslonu (`SpotifyWebPlayerHost` + `BackgroundAudioWebView`), 1-klik ikona **Spotify Web (BMW zvuk)** u CarPlay Docku (`DockAppCatalog.PACKAGE_SPOTIFY_WEB`), automatska pauza pri BMW FM radiju i automatski povrat zvuka s FM-a pri Playu, te pametno usmjeravanje tipki na volanu/Docku.
 
 ---
 
@@ -92,7 +93,7 @@
 app/src/main/java/io/bimmergestalt/bmwcarplay/
 ├── ProbeApp.kt                       # Globalni disk crash-logger + crash-safe povrat glasnoće + lazy SpotifyWebPlayerHost + zadane dock ikone (0% u mirovanju)
 ├── config/
-│   └── ProbePrefs.kt                 # Postavke (BT MAC, ciljani BMW, izvor slike, raspored, dock L/D, rezanje G/D, 4 dock appa, CarPlay zvuk + utišavanje + FM TEARDOWN handoff, auto-spajanje, MFi, RFCOMM, HomeKit Ed25519)
+│   └── ProbePrefs.kt                 # Postavke (BT MAC, ciljani BMW, izvor slike, raspored, dock L/D, rezanje G/D, 4 dock appa, CarPlay zvuk + utišavanje + FM TEARDOWN handoff, auto-spajanje, auto-Spotify Web, MFi, RFCOMM, HomeKit Ed25519)
 ├── diag/
 │   ├── DiagnosticLogger.kt           # Live log + automatsko spremanje filesDir/logs/session_*.log (zadnjih 10)
 │   └── HexDump.kt                    # Čitljiv HEX/ASCII ispis i sanitizacija NUL bajtova
@@ -132,8 +133,9 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │   ├── AacLcAudioEncoder.kt          # MediaCodec PCM16-LE -> sirovi 1024-uzorčni AAC-LC okviri (256/192 kbps)
 │   └── CarPlayAudioSender.kt         # AudioPlaybackCapture -> AAC-LC/PCM UDP RTP + phase-locked AudioSync + suspend/reattach transporta + siguran mute/focus/volume guard
 ├── spotifyweb/
-│   ├── SpotifyWebPolicy.kt           # Čiste Kotlin politike: Desktop UA, Widevine-only dozvole, blokiranje spotify:/intent:, pametno usmjeravanje tipki i JS naredbe
-│   ├── SpotifyWebPlayerHost.kt       # Lazy singleton WebView host s pozadinskom reprodukcijom (dok su Karte na ekranu) i 0% u mirovanju (shutdown)
+│   ├── NonInteractiveBgContainer.kt  # Nevidljivi, ne-interaktivni prozor-sidro iza MainActivity za auto-pokretanje bez krađe dodira/fokusa
+│   ├── SpotifyWebPolicy.kt           # Čiste Kotlin politike: Desktop UA, Widevine-only dozvole, blokiranje spotify:/intent:, auto-start, usmjeravanje tipki i JS naredbe
+│   ├── SpotifyWebPlayerHost.kt       # Lazy singleton WebView host s pozadinskom reprodukcijom, auto-startom pri BMW spajanju i 0% u mirovanju (shutdown)
 │   └── SpotifyWebPlayerActivity.kt   # Tamni full-screen player s kompaktnom BMW gornjom trakom (Natrag, Osvježi, Pozadina, Ugasi)
 ├── input/
 │   ├── TouchGestureEngine.kt         # Čista Kotlin state-mašina za streaming continueStroke (tap, live drag, long-press, double-tap, watchdog)

@@ -66,6 +66,8 @@ class SpotifyWebPlayerHost(
     // Strictly accessed on the main thread
     private var contextWrapper: MutableContextWrapper? = null
     private var webView: BackgroundAudioWebView? = null
+    private var bgAnchorContainer: ViewGroup? = null
+    private var bgAnchorContext: Context? = null
 
     val isActive: Boolean get() = _state.value.isActive
     val isPlaying: Boolean get() = _state.value.isPlaying
@@ -74,6 +76,69 @@ class SpotifyWebPlayerHost(
     /** Registers a callback fired whenever Spotify Web transitions from paused/stopped -> playing. */
     fun setOnPlaybackStartedListener(listener: (() -> Unit)?) {
         onPlaybackStartedRef.set(listener)
+    }
+
+    /**
+     * Registers `MainActivity`'s invisible, non-interactive background container so [startInBackground]
+     * and closed-Activity background playback keep the `WebView` attached to a real Android `Window`
+     * for reliable Widevine EME DRM + Spotify Connect registration.
+     */
+    fun registerBackgroundAnchor(container: ViewGroup, activityContext: Context) {
+        runOnMain {
+            bgAnchorContainer = container
+            bgAnchorContext = activityContext
+            val view = webView
+            if (view != null && view.parent == null) {
+                attachToBackgroundAnchorLocked(view, container, activityContext)
+            }
+        }
+    }
+
+    /** Unregisters the background anchor on `MainActivity.onDestroy` without leaking the Activity. */
+    fun unregisterBackgroundAnchor(container: ViewGroup) {
+        runOnMain {
+            if (bgAnchorContainer === container) {
+                val view = webView
+                if (view != null && view.parent === container) {
+                    container.removeView(view)
+                    contextWrapper?.baseContext = appContext
+                    runCatching { CookieManager.getInstance().flush() }
+                }
+                bgAnchorContainer = null
+                bgAnchorContext = null
+            }
+        }
+    }
+
+    /**
+     * Lazily starts the embedded Spotify Web Player silently in the background (idempotent: does
+     * nothing if already running) so `Web Player (Chrome)` becomes visible automatically in the
+     * official Spotify mobile app as soon as BMW CarPlay connects.
+     */
+    fun startInBackground(reason: String) {
+        runOnMain {
+            if (webView != null) return@runOnMain
+            val anchor = bgAnchorContainer
+            val anchorCtx = bgAnchorContext
+            val view = ensureWebViewCreated(anchorCtx ?: appContext)
+            view.allowBackgroundPlayback = true
+
+            if (anchor != null && anchorCtx != null) {
+                attachToBackgroundAnchorLocked(view, anchor, anchorCtx)
+            } else {
+                // Fallback if MainActivity is not currently alive: give Blink desktop layout size
+                val wSpec = View.MeasureSpec.makeMeasureSpec(1024, View.MeasureSpec.EXACTLY)
+                val hSpec = View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY)
+                view.measure(wSpec, hSpec)
+                view.layout(0, 0, 1024, 600)
+            }
+            view.onResume()
+            view.resumeTimers()
+            logger.log(
+                "SPOTIFY-WEB",
+                "✓ Auto-pokrenut Spotify Web u pozadini ($reason, prozor=${anchor != null}) — uskoro dostupan u Spotify appu kao Web Player",
+            )
+        }
     }
 
     /**
@@ -106,7 +171,8 @@ class SpotifyWebPlayerHost(
 
     /**
      * Detaches the `WebView` from a closing Activity container WITHOUT pausing or destroying audio,
-     * and swaps the `MutableContextWrapper` back to `appContext` so the Activity is never leaked.
+     * re-attaching it to `MainActivity`'s invisible anchor if alive (or falling back to `appContext`)
+     * so the destroyed Activity is never leaked.
      */
     fun detach(container: ViewGroup, activityDestroyed: Boolean) {
         runOnMain {
@@ -114,11 +180,37 @@ class SpotifyWebPlayerHost(
             if (view != null && activityDestroyed) {
                 if (view.parent === container) {
                     container.removeView(view)
+                    val anchor = bgAnchorContainer
+                    val anchorCtx = bgAnchorContext
+                    if (anchor != null && anchorCtx != null && anchor !== container) {
+                        attachToBackgroundAnchorLocked(view, anchor, anchorCtx)
+                    } else {
+                        contextWrapper?.baseContext = appContext
+                    }
                 }
-                contextWrapper?.baseContext = appContext
                 runCatching { CookieManager.getInstance().flush() }
             }
             _state.update { it.copy(isUiVisible = false) }
+        }
+    }
+
+    private fun attachToBackgroundAnchorLocked(
+        view: BackgroundAudioWebView,
+        anchor: ViewGroup,
+        anchorCtx: Context,
+    ) {
+        contextWrapper?.baseContext = anchorCtx
+        val prev = view.parent as? ViewGroup
+        if (prev !== anchor) {
+            prev?.removeView(view)
+            anchor.removeAllViews()
+            anchor.addView(
+                view,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
         }
     }
 

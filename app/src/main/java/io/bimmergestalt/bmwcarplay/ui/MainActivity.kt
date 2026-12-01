@@ -170,6 +170,7 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         app = application as ProbeApp
+        app.spotifyWebHost.registerBackgroundAnchor(binding.spotifyBgAnchor, this)
         binding.txtHeaderSubtitle.text =
             "Faza 4B · v${BuildConfig.VERSION_NAME} · Zrcaljenje + CarPlay Dock + Zvuk (HU_ENTRYNAV2)"
         if (!app.orchestrator.state.value.isRunning) {
@@ -226,6 +227,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        app.spotifyWebHost.unregisterBackgroundAnchor(binding.spotifyBgAnchor)
         if (isFinishing && !app.orchestrator.state.value.isRunning) {
             app.spotifyWebHost.shutdown("zatvaranje aplikacije")
         }
@@ -402,7 +404,21 @@ class MainActivity : AppCompatActivity() {
             app.orchestrator.notifyMutePhoneSpeakerChanged(checked)
         }
 
-        // 7b. Embedded Official Spotify Web Player buttons (Widevine EME DRM -> CarPlay Audio)
+        // 7b. Embedded Official Spotify Web Player buttons & auto-start toggle (Widevine EME DRM -> CarPlay Audio)
+        binding.switchAutoStartSpotifyWeb.isChecked = app.prefs.autoStartSpotifyWebOnConnect
+        binding.switchAutoStartSpotifyWeb.setOnCheckedChangeListener { _, checked ->
+            app.prefs.autoStartSpotifyWebOnConnect = checked
+            app.orchestrator.notifyAutoStartSpotifyWebChanged(checked)
+            Toast.makeText(
+                this,
+                if (checked) {
+                    "Spotify Web će se sam pokrenuti u pozadini kad se BMW spoji (0 % u mirovanju)"
+                } else {
+                    "Automatsko pokretanje Spotify Web Playera isključeno"
+                },
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
         binding.btnOpenSpotifyWeb.setOnClickListener {
             startActivity(Intent(this, SpotifyWebPlayerActivity::class.java))
         }

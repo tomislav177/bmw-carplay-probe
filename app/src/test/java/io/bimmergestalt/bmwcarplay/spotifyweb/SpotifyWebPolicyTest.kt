@@ -139,4 +139,36 @@ class SpotifyWebPolicyTest {
         assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.PREV).contains("control-button-skip-back"))
         assertTrue(SpotifyWebPolicy.JS_FORCE_DESKTOP_VIEWPORT.contains("width=1024"))
     }
+
+    @Test
+    fun shouldAutoStartOnBmwConnect_requiresToggleMirrorAndAudio() {
+        assertTrue(
+            SpotifyWebPolicy.shouldAutoStartOnBmwConnect(
+                autoStartEnabled = true,
+                isScreenMirrorMode = true,
+                carPlayAudioEnabled = true,
+            ),
+        )
+        assertFalse(
+            SpotifyWebPolicy.shouldAutoStartOnBmwConnect(
+                autoStartEnabled = false,
+                isScreenMirrorMode = true,
+                carPlayAudioEnabled = true,
+            ),
+        )
+        assertFalse(
+            SpotifyWebPolicy.shouldAutoStartOnBmwConnect(
+                autoStartEnabled = true,
+                isScreenMirrorMode = false,
+                carPlayAudioEnabled = true,
+            ),
+        )
+        assertFalse(
+            SpotifyWebPolicy.shouldAutoStartOnBmwConnect(
+                autoStartEnabled = true,
+                isScreenMirrorMode = true,
+                carPlayAudioEnabled = false,
+            ),
+        )
+    }
 }

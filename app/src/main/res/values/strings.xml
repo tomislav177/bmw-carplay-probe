@@ -37,6 +37,7 @@
     <string name="audio_capture_hint">Glazba/radio (TuneIn, NewPipe, YouTube i ugrađeni Spotify Web Player) idu na BMW zvučnike bez eha. Kad na BMW-u prebaciš na FM radio, aplikacija pauzira glazbu i vraća glasnoću mobitela za Google Karte.</string>
     <string name="spotify_web_box_title">Spotify Web Player (BMW zvuk bez DRM blokade)</string>
     <string name="spotify_web_status_idle">Prijavi se jednom — službeni Spotify app može ostati instaliran, a glazba svira u pozadini dok koristiš Google Karte.</string>
+    <string name="switch_spotify_web_auto_start">Automatski pokreni u pozadini kad se BMW spoji</string>
     <string name="spotify_web_activity_title">Spotify Web (BMW)</string>
     <string name="btn_spotify_open">Otvori Spotify Web Player</string>
     <string name="btn_spotify_stop">Zaustavi player</string>

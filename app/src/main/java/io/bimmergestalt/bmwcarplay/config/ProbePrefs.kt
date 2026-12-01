@@ -60,6 +60,7 @@ class ProbePrefs(context: Context) {
         private const val KEY_SAVED_MEDIA_VOLUME = "carplay_audio_saved_media_vol_v1"
         private const val KEY_VOLUME_MUTED_BY_APP = "carplay_audio_muted_by_app_v1"
         private const val KEY_REPLY_AUDIO_CHANGE_MODES = "audio_fm_handoff_teardown_v2"
+        private const val KEY_AUTO_START_SPOTIFY_WEB = "spotify_web_auto_start_on_connect_v1"
         private const val PREFIX_MFI_SERIAL_OK = "mfi_ok_len_"
 
         private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
@@ -185,6 +186,12 @@ class ProbePrefs(context: Context) {
         get() = prefs.getBoolean(KEY_REPLY_AUDIO_CHANGE_MODES, true)
         set(value) {
             prefs.edit().putBoolean(KEY_REPLY_AUDIO_CHANGE_MODES, value).apply()
+        }
+
+    var autoStartSpotifyWebOnConnect: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_START_SPOTIFY_WEB, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_START_SPOTIFY_WEB, value).apply()
         }
 
     var mirrorLayoutMode: MirrorLayoutMode

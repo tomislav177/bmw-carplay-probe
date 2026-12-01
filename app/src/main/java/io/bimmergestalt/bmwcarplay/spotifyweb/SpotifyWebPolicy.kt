@@ -96,6 +96,16 @@ object SpotifyWebPolicy {
         return !externalMusicActive
     }
 
+    /**
+     * Auto-starts the embedded Spotify Web Player silently in the background ONLY when the user
+     * enabled the toggle AND the active BMW session is using Screen Mirroring + CarPlay Audio.
+     */
+    fun shouldAutoStartOnBmwConnect(
+        autoStartEnabled: Boolean,
+        isScreenMirrorMode: Boolean,
+        carPlayAudioEnabled: Boolean,
+    ): Boolean = autoStartEnabled && isScreenMirrorMode && carPlayAudioEnabled
+
     /** Formats a clean, compact Croatian/universal track title from MediaSession metadata or `document.title`. */
     fun cleanTrackLabel(rawTitle: String?, rawArtist: String?, documentTitle: String?): String? {
         val title = rawTitle?.trim().orEmpty()

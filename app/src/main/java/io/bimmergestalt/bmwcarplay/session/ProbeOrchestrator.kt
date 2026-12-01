@@ -31,6 +31,7 @@ import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_WIFI
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_WIFI_CREDS
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.StepStatus
 import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerHost
+import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPolicy
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,6 +70,7 @@ class ProbeOrchestrator(
     private val airPlayProbeRunning = AtomicBoolean(false)
     private val airPlayInfoSucceeded = AtomicBoolean(false)
     private val videoSessionRunning = AtomicBoolean(false)
+    private val videoActiveNow = AtomicBoolean(false)
     private val earlyConnectAutoRetryUsed = AtomicBoolean(false)
     private val sessionFailedMfiLengths: MutableSet<Int> = Collections.synchronizedSet(HashSet())
 
@@ -121,6 +123,20 @@ class ProbeOrchestrator(
     /** Live-toggles phone speaker muting during an active CarPlay audio session. */
     fun notifyMutePhoneSpeakerChanged(enabled: Boolean) {
         carPlayRtspSession.setMutePhoneSpeaker(enabled)
+    }
+
+    /** Immediately starts background Spotify Web Player if enabled during an active BMW CarPlay session. */
+    fun notifyAutoStartSpotifyWebChanged(enabled: Boolean) {
+        if (enabled &&
+            videoActiveNow.get() &&
+            SpotifyWebPolicy.shouldAutoStartOnBmwConnect(
+                autoStartEnabled = true,
+                isScreenMirrorMode = prefs.videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR,
+                carPlayAudioEnabled = prefs.carPlayAudioEnabled,
+            )
+        ) {
+            spotifyWebHost.startInBackground("uključen prekidač auto-pokretanja")
+        }
     }
 
     /**
@@ -194,7 +210,8 @@ class ProbeOrchestrator(
             "BT MAC mobitela=$phoneMac | Ciljani auto=${target?.let { "${it.name} (${it.address})" } ?: "Automatski BMW*"} | " +
                 "Izvor=${videoSource.labelHr} | Raspored=${mirrorCfg.layoutMode.name} | Dock=${mirrorCfg.dockSide.name} | " +
                 "Rezanje=${mirrorCfg.cropTopPx}/${mirrorCfg.cropBottomPx}px | MediaProjection=${screenCaptureManager.hasActiveProjection()} | " +
-                "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}, fmTeardown=${prefs.replyToAudioChangeModes}) | " +
+                "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}, fmTeardown=${prefs.replyToAudioChangeModes}, " +
+                "autoSpotifyWeb=${prefs.autoStartSpotifyWebOnConnect}) | " +
                 "Auto-spajanje=${prefs.autoConnectOnOpen} | RFCOMM=${rfcommMode.labelHr} | MFi=${mfiMode.labelHr}",
         )
 
@@ -336,6 +353,7 @@ class ProbeOrchestrator(
         pendingForegroundWifi.set(null)
         carPlayRtspSession.stop()
         videoSessionRunning.set(false)
+        videoActiveNow.set(false)
         if (releaseProjection) {
             spotifyWebHost.shutdown("kraj CarPlay sesije")
             screenCaptureManager.stopAndReleaseAll()
@@ -855,6 +873,15 @@ class ProbeOrchestrator(
                     onVideoStarted = { display ->
                         if (sessionGen.get() != gen) return@runSession
                         earlyConnectAutoRetryUsed.set(false)
+                        videoActiveNow.set(true)
+                        if (SpotifyWebPolicy.shouldAutoStartOnBmwConnect(
+                                autoStartEnabled = prefs.autoStartSpotifyWebOnConnect,
+                                isScreenMirrorMode = videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR,
+                                carPlayAudioEnabled = audioEnabled,
+                            )
+                        ) {
+                            spotifyWebHost.startInBackground("BMW CarPlay spojen")
+                        }
                         activeDisplayLabel = "${display.width}×${display.height} @ ${display.maxFps}fps ($modePrefix)"
                         val audioSuffix = activeAudioLabel?.let { " · Zvuk: $it" } ?: ""
                         _state.update {
@@ -883,6 +910,7 @@ class ProbeOrchestrator(
                     onFailure = { reasonHr ->
                         if (sessionGen.get() != gen) return@runSession
                         airPlayInfoSucceeded.set(false)
+                        videoActiveNow.set(false)
                         val isEarlyEof = reasonHr.contains("EOF", ignoreCase = true) ||
                             reasonHr.contains("reset", ignoreCase = true)
                         if (isEarlyEof &&
@@ -933,6 +961,7 @@ class ProbeOrchestrator(
                     onEnded = { reasonHr ->
                         if (sessionGen.get() != gen) return@runSession
                         airPlayInfoSucceeded.set(false)
+                        videoActiveNow.set(false)
                         logger.log("AIRPLAY-INFO", "Resetiram airPlayInfoSucceeded=false nakon prekida sesije — spreman za automatsko ponovno spajanje BMW-a")
                         _state.update {
                             it.copy(
@@ -944,6 +973,7 @@ class ProbeOrchestrator(
                 )
             } finally {
                 videoSessionRunning.set(false)
+                videoActiveNow.set(false)
             }
         }, "carplay-video-session-gen$gen").apply {
             isDaemon = true

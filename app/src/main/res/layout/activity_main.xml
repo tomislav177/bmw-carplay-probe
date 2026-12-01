@@ -5,9 +5,17 @@
     android:layout_height="match_parent"
     android:fitsSystemWindows="true">
 
+    <!-- Empty when idle (0% overhead); hosts background Spotify WebView only during active BMW sessions -->
+    <io.bimmergestalt.bmwcarplay.spotifyweb.NonInteractiveBgContainer
+        android:id="@+id/spotifyBgAnchor"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:alpha="0" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:background="@color/surface_bg"
         android:orientation="vertical">
 
         <!-- Header bar -->
@@ -422,6 +430,15 @@
                                     android:text="@string/spotify_web_status_idle"
                                     android:textColor="#134E27"
                                     android:textSize="11sp" />
+
+                                <com.google.android.material.materialswitch.MaterialSwitch
+                                    android:id="@+id/switchAutoStartSpotifyWeb"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="4dp"
+                                    android:text="@string/switch_spotify_web_auto_start"
+                                    android:textColor="#134E27"
+                                    android:textSize="12sp" />
 
                                 <com.google.android.material.button.MaterialButton
                                     android:id="@+id/btnOpenSpotifyWeb"
