@@ -49,6 +49,7 @@ class AirPlayInfoClient(
         private const val MDNS_GRACE_BEFORE_GATEWAY_FALLBACK_MS = 5_000L
         private const val RETRY_INTERVAL_MS = 2_000L
         private const val TOTAL_PROBE_WINDOW_MS = 45_000L
+        private const val MAX_RTSP_RESPONSE_BYTES = 2 * 1024 * 1024 // 2 MB cap
 
         /**
          * Stable sort placing IPv4 addresses ahead of IPv6 addresses (e.g. link-local `fe80::...`)
@@ -62,6 +63,7 @@ class AirPlayInfoClient(
     private val candidates = CopyOnWriteArrayList<EndpointCandidate>()
     private val wakeupLock = Object()
     private val running = AtomicBoolean(false)
+    private val runGen = java.util.concurrent.atomic.AtomicLong(0L)
     private val activeSocket = java.util.concurrent.atomic.AtomicReference<Socket?>(null)
 
     fun clearCandidates() {
@@ -87,6 +89,7 @@ class AirPlayInfoClient(
     }
 
     fun stop() {
+        runGen.incrementAndGet()
         running.set(false)
         runCatching { activeSocket.getAndSet(null)?.close() }
         triggerImmediateRetry()
@@ -101,6 +104,7 @@ class AirPlayInfoClient(
         onSuccess: (InfoResult) -> Unit,
         onFailure: (reasonHr: String) -> Unit,
     ) {
+        val myGen = runGen.incrementAndGet()
         running.set(true)
         val startedAt = nowMs()
         val deadline = startedAt + TOTAL_PROBE_WINDOW_MS
@@ -114,7 +118,7 @@ class AirPlayInfoClient(
                 "fallback na gateway:7000 nakon ${MDNS_GRACE_BEFORE_GATEWAY_FALLBACK_MS / 1000}s ako mDNS ne vrati rezultat)...",
         )
 
-        while (running.get() && nowMs() < deadline) {
+        while (running.get() && runGen.get() == myGen && nowMs() < deadline) {
             val carNetInfo = carNetInfoProvider()
             if (carNetInfo == null) {
                 waitWithWakeup(500L)
@@ -145,14 +149,14 @@ class AirPlayInfoClient(
 
             attempt++
             for (target in snapshot) {
-                if (!running.get()) return
-                val latestNet = carNetInfoProvider() ?: return
+                if (!running.get() || runGen.get() != myGen) return
+                val latestNet = carNetInfoProvider() ?: break
                 logger.log(
                     "AIRPLAY-INFO",
                     "Pokušaj #$attempt: GET /info RTSP/1.0 -> ${target.host}:${target.port} [${target.source}]",
                 )
-                val result = tryFetchInfoWithFallback(latestNet, target.host, target.port)
-                if (result != null) {
+                val result = tryFetchInfoWithFallback(latestNet, target.host, target.port, myGen)
+                if (result != null && runGen.get() == myGen) {
                     running.set(false)
                     logger.log("AIRPLAY-INFO", formatInfoSummaryHr(result))
                     onSuccess(result)
@@ -163,7 +167,7 @@ class AirPlayInfoClient(
             waitWithWakeup(RETRY_INTERVAL_MS)
         }
 
-        if (running.compareAndSet(true, false)) {
+        if (runGen.get() == myGen && running.compareAndSet(true, false)) {
             val msg = "AirPlay GET /info nije uspio unutar ${TOTAL_PROBE_WINDOW_MS / 1000}s (kandidati: ${candidates.map { "${it.host}:${it.port}" }})"
             logger.log("AIRPLAY-INFO", "✗ $msg")
             onFailure(msg)
@@ -174,13 +178,14 @@ class AirPlayInfoClient(
         carNetInfo: CarWifiConnector.CarNetworkInfo,
         host: String,
         port: Int,
+        myGen: Long,
     ): InfoResult? {
         // Standard iOS Wireless CarPlay GET /info includes qualifier=["txtAirPlay"].
         // If an older head unit responds with a non-200 status, fall back immediately to empty bplist {}.
         val qualifierBody = BinaryPlist.encode(linkedMapOf("qualifier" to listOf("txtAirPlay")))
         val firstAttempt = tryFetchInfo(carNetInfo, host, port, qualifierBody, "qualifier=txtAirPlay")
         if (firstAttempt.result != null) return firstAttempt.result
-        if (firstAttempt.gotNon200RtspResponse && running.get()) {
+        if (firstAttempt.gotNon200RtspResponse && running.get() && runGen.get() == myGen) {
             logger.log("AIRPLAY-INFO", "Auto vratio non-200 na qualifier=txtAirPlay — ponavljam s praznim bplist {}...")
             val emptyBody = BinaryPlist.encode(linkedMapOf<String, Any?>())
             return tryFetchInfo(carNetInfo, host, port, emptyBody, "prazan bplist").result
@@ -294,6 +299,9 @@ class AirPlayInfoClient(
             val n = input.read(chunk)
             if (n < 0) break
             if (n == 0) continue
+            if (acc.size() + n > MAX_RTSP_RESPONSE_BYTES) {
+                throw IOException("RTSP odgovor premašuje ograničenje (${MAX_RTSP_RESPONSE_BYTES} B)")
+            }
             acc.write(chunk, 0, n)
 
             val current = acc.toByteArray()
@@ -302,12 +310,15 @@ class AirPlayInfoClient(
                 if (headerEnd >= 0) {
                     val headerText = String(current, 0, headerEnd, Charsets.ISO_8859_1)
                     contentLength = extractContentLength(headerText)
+                    if (contentLength > MAX_RTSP_RESPONSE_BYTES) {
+                        throw IOException("Nevaljan Content-Length=$contentLength")
+                    }
                 }
             }
             if (headerEnd >= 0) {
                 val bodyStart = headerEnd + 4
                 val receivedBodyLen = current.size - bodyStart
-                if (contentLength >= 0 && receivedBodyLen >= contentLength) {
+                if (contentLength == 0 || (contentLength > 0 && receivedBodyLen >= contentLength)) {
                     break
                 }
             }

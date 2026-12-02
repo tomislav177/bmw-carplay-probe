@@ -29,7 +29,6 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.PortUnreachableException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -45,9 +44,9 @@ import java.util.concurrent.locks.LockSupport
  * [MediaProjection] token, encodes to raw AAC-LC (`type=102`, 1024 samples/frame — verified for
  * BMW `HU_ENTRYNAV2`) or streams raw PCM16-LE (`type=100`, 352 samples/frame), paces UDP emission
  * on a dedicated monotonic [AudioPacerPolicy] thread, caches the last 512 packets in
- * [RtpResendRingBuffer] to answer BMW RTCP `0xD5`/`0xD6` retransmit requests on `localControlPort`,
- * and applies transparent headroom-aware makeup gain ([SpotifyAudioLeveler]) strictly when the
- * embedded Spotify Web Player is active.
+ * [RtpResendRingBuffer] to answer BMW RTCP `0xD5` retransmit requests with `0xD6` responses on
+ * `localControlPort`, and applies transparent headroom-aware makeup gain ([SpotifyAudioLeveler])
+ * strictly when the embedded Spotify Web Player is active.
  */
 class CarPlayAudioSender(
     private val context: Context,
@@ -65,6 +64,7 @@ class CarPlayAudioSender(
     private val onStatsUpdate: ((packetsSent: Long, nonSilentPackets: Long, peak: Int) -> Unit)? = null,
     private val onDrmSilenceWarning: ((warningHr: String?) -> Unit)? = null,
     private val onUserMediaPlaybackRequested: (() -> Unit)? = null,
+    private val onExternalMediaActive: (() -> Unit)? = null,
 ) {
     companion object {
         private const val UDP_SEND_BUFFER_BYTES = 256 * 1024
@@ -77,8 +77,11 @@ class CarPlayAudioSender(
         private const val FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS = 10_000L
         internal const val RECENT_MEDIA_BEFORE_FOCUS_LOSS_MS = 2_500L
         private const val FOCUS_REARM_GRACE_MS = 150L
+        private const val FOCUS_REARM_RETRY_DELAY_MS = 15_000L
+        private const val MAX_FOCUS_REARM_RETRIES = 12
         internal const val FM_TAKE_SETTLE_MS = 1_500L
         internal const val FALLBACK_RETAKE_COOLDOWN_MS = 3_000L
+        internal const val FALLBACK_RETAKE_DEBOUNCE_MS = 500L
         private const val MEDIA_PAUSE_SETTLE_MS = 180L
         private const val TRANSPORT_JOIN_TIMEOUT_MS = 400L
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
@@ -108,7 +111,7 @@ class CarPlayAudioSender(
          * already lost earlier (e.g. a stalled/DRM app took focus and the 10s window expired with
          * no active track), a later fresh `USAGE_MEDIA`/`USAGE_GAME` transition (`false -> true`)
          * after FM settle still triggers CarPlay audio retake — while Google Maps / Radarbot
-         * (`USAGE_ASSISTANCE_NAVIGATION_GUIDANCE`) never trigger because `nowMediaActive == false`.
+         * (`USAGE_ASSISTANCE_NAVIGATION_GUIDANCE`) and active phone calls never trigger retake.
          */
         internal fun shouldTriggerFallbackMediaRetake(
             carOwnsAudio: Boolean,
@@ -120,8 +123,9 @@ class CarPlayAudioSender(
             lastFallbackRetakeAtMs: Long,
             settleMs: Long = FM_TAKE_SETTLE_MS,
             cooldownMs: Long = FALLBACK_RETAKE_COOLDOWN_MS,
+            inVoiceCall: Boolean = false,
         ): Boolean {
-            if (!carOwnsAudio) return false
+            if (!carOwnsAudio || inVoiceCall) return false
             if (holdingPauseFocus) return false
             if (prevMediaActive || !nowMediaActive) return false
             if (carTookAudioAtMs > 0L && (nowMs - carTookAudioAtMs) < settleMs) return false
@@ -170,6 +174,8 @@ class CarPlayAudioSender(
     private val carTookAudioAtMs = AtomicLong(0L)
     private val lastMediaActiveSeenAtMs = AtomicLong(0L)
     private val lastFallbackRetakeAtMs = AtomicLong(0L)
+    private val carTakeSeq = AtomicLong(0L)
+    private val focusRearmRetryCount = AtomicInteger(0)
     private val assistantLogCount = AtomicInteger(0)
 
     private val drmSilenceDetector = DrmSilenceDetector()
@@ -220,6 +226,7 @@ class CarPlayAudioSender(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingAssistantRemute: Runnable? = null
     private var pendingFocusRearm: Runnable? = null
+    private var pendingFallbackRetake: Runnable? = null
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
     private var volumeReceiver: BroadcastReceiver? = null
     private var pauseFocusRequest: AudioFocusRequest? = null
@@ -246,26 +253,31 @@ class CarPlayAudioSender(
             val nowMs = SystemClock.uptimeMillis()
             val deadline = nowMs + FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS
             focusLossRetakeDeadlineMs.set(deadline)
+            val tookAt = carTookAudioAtMs.get()
+            val settledAfterFmTake = tookAt <= 0L || (nowMs - tookAt) >= FM_TAKE_SETTLE_MS
+            val lastSeen = lastMediaActiveSeenAtMs.get()
             val recentMedia = hasRecentMediaBeforeFocusLoss(
                 nowMs = nowMs,
-                lastMediaActiveSeenAtMs = lastMediaActiveSeenAtMs.get(),
-                carTookAudioAtMs = carTookAudioAtMs.get(),
+                lastMediaActiveSeenAtMs = lastSeen,
+                carTookAudioAtMs = tookAt,
             )
+            val activeSettled = settledAfterFmTake && activeMediaPlayerPresent.get()
+            val detailHr = when {
+                recentMedia -> "aktivni medij već potvrđen (prethodno=${nowMs - lastSeen}ms) — odmah vraćam CarPlay zvuk!"
+                activeSettled -> "aktivni medij već aktivan — odmah vraćam CarPlay zvuk!"
+                else -> "čekam potvrdu aktivnog medija (${FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS / 1000}s prozor) za povrat CarPlay zvuka"
+            }
             logger.log(
                 "AUDIO",
-                "Detektiran trajni AUDIOFOCUS_LOSS dok BMW drži zvuk (FM) — " +
-                    if (activeMediaPlayerPresent.get() || recentMedia) {
-                        "aktivni medij već potvrđen (prethodno=${nowMs - lastMediaActiveSeenAtMs.get()}ms) — odmah vraćam CarPlay zvuk!"
-                    } else {
-                        "čekam potvrdu aktivnog medija (${FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS / 1000}s prozor) za povrat CarPlay zvuka"
-                    },
+                "Detektiran trajni AUDIOFOCUS_LOSS dok BMW drži zvuk (FM) — $detailHr",
             )
-            // Match both active media right now AND Chromium/WebView media that started just before AUDIOFOCUS_LOSS
-            if (activeMediaPlayerPresent.get() || recentMedia) {
+            // Match both settled active media right now AND Chromium/WebView media that started just before AUDIOFOCUS_LOSS
+            if (activeSettled || recentMedia) {
                 lastMediaActiveSeenAtMs.set(0L)
                 maybeTriggerConfirmedRetake()
             } else {
                 // If no media starts within 10s, silently re-arm guard AudioFocus so future Play never deadlocks
+                focusRearmRetryCount.set(0)
                 scheduleFocusRearm()
             }
         }
@@ -278,10 +290,22 @@ class CarPlayAudioSender(
      */
     fun releasePauseFocusForLocalPlayback(reason: String) {
         cancelPendingFocusRearm()
+        cancelPendingFallbackRetake()
         if (holdingPauseFocus.get() || pauseFocusRequest != null) {
             abandonPauseFocus()
             logger.log("AUDIO", "Oslobođen čuvarski AudioFocus za lokalni player ($reason)")
         }
+    }
+
+    /**
+     * Re-arms the silent guard `AudioFocusRequest` if BMW rejected a user-initiated retake after
+     * [releasePauseFocusForLocalPlayback] had released the guard focus.
+     */
+    fun rearmGuardFocusAfterRetakeRejected() {
+        if (!running.get() || !carOwnsAudio.get()) return
+        if (holdingPauseFocus.get()) return
+        focusRearmRetryCount.set(0)
+        scheduleFocusRearm(delayMs = 2_000L)
     }
 
     /**
@@ -295,6 +319,9 @@ class CarPlayAudioSender(
                 if (paused) snap.pacerQueue.clear()
                 snap.pacerQueueLock.notifyAll()
             }
+        }
+        if (paused) {
+            pacerThread?.let { LockSupport.unpark(it) }
         }
         if (prev != paused) {
             if (!paused) {
@@ -316,25 +343,28 @@ class CarPlayAudioSender(
      * voice prompts remain audible on the phone while FM radio plays.
      */
     fun onCarTookMainAudio() {
+        val mySeq = carTakeSeq.incrementAndGet()
         carOwnsAudio.set(true)
         carTookAudioAtMs.set(SystemClock.uptimeMillis())
         focusLossRetakeDeadlineMs.set(0L)
         lastMediaActiveSeenAtMs.set(0L)
+        focusRearmRetryCount.set(0)
         cancelPendingFocusRearm()
+        cancelPendingFallbackRetake()
         cancelPendingAssistantRemute()
         assistantActive.set(false)
         drmSilenceDetector.reset()
         onDrmSilenceWarning?.invoke(null)
 
         Thread({
-            if (!running.get()) return@Thread
+            if (!running.get() || !carOwnsAudio.get() || carTakeSeq.get() != mySeq) return@Thread
             pausePhoneMedia(holdFocus = true, reason = "BMW preuzeo zvuk (FM radio)")
             try {
                 Thread.sleep(MEDIA_PAUSE_SETTLE_MS)
             } catch (_: InterruptedException) {
                 return@Thread
             }
-            if (!running.get() || !carOwnsAudio.get()) return@Thread
+            if (!running.get() || !carOwnsAudio.get() || carTakeSeq.get() != mySeq) return@Thread
             synchronized(muteLock) {
                 if (speakerMutedNow.get() || prefs.volumeMutedByApp || prefs.savedMediaVolumeBeforeMute > 0) {
                     restorePhoneMediaSpeakerLocked(reason = "BMW preuzeo zvuk (FM radio — navigacija čujna na mobitelu)")
@@ -351,10 +381,13 @@ class CarPlayAudioSender(
      * Releases any held pause focus and re-mutes the phone speaker if the user mute switch is ON.
      */
     fun onCarPlayRegainedMainAudio() {
+        carTakeSeq.incrementAndGet()
         carOwnsAudio.set(false)
         focusLossRetakeDeadlineMs.set(0L)
         lastMediaActiveSeenAtMs.set(0L)
+        focusRearmRetryCount.set(0)
         cancelPendingFocusRearm()
+        cancelPendingFallbackRetake()
         abandonPauseFocus()
         synchronized(muteLock) {
             if (running.get() && userMuteEnabled.get() && !volumeGuardDisabledForSession.get()) {
@@ -405,6 +438,7 @@ class CarPlayAudioSender(
         val framePcmBytes: Int,
     ) {
         val dataSendLock = Any()
+        val ctrlSendLock = Any()
         val pacerQueueLock = Object()
         val pacerQueue = ArrayDeque<ByteArray>(AudioPacerPolicy.MAX_QUEUE_FRAMES + 2)
         val resendBuffer = RtpResendRingBuffer()
@@ -440,8 +474,10 @@ class CarPlayAudioSender(
         lastMediaActiveSeenAtMs.set(0L)
         lastFallbackRetakeAtMs.set(0L)
         lastVolumeKeyPressMs.set(0L)
+        focusRearmRetryCount.set(0)
         assistantLogCount.set(0)
         cancelPendingFocusRearm()
+        cancelPendingFallbackRetake()
         drmSilenceDetector.reset()
         spotifyLeveler.reset()
 
@@ -728,10 +764,12 @@ class CarPlayAudioSender(
     @Synchronized
     fun stop() {
         val wasRunning = running.getAndSet(false)
+        carTakeSeq.incrementAndGet()
         unregisterPlaybackWatcher()
         unregisterVolumeKeyGuard()
         cancelPendingAssistantRemute()
         cancelPendingFocusRearm()
+        cancelPendingFallbackRetake()
         assistantActive.set(false)
         focusLossRetakeDeadlineMs.set(0L)
         onDrmSilenceWarning?.invoke(null)
@@ -1021,8 +1059,9 @@ class CarPlayAudioSender(
     }
 
     /**
-     * Listens on our advertised `localControlPort` for BMW RTCP `0xD5`/`0xD6` retransmit requests
-     * and immediately resends the exact cached encrypted RTP packet from [RtpResendRingBuffer].
+     * Listens on our advertised `localControlPort` for BMW RTCP `0xD5` retransmit requests
+     * and immediately resends the exact cached encrypted RTP packet wrapped in AirTunes `0xD6`
+     * over the control socket back to the head unit.
      */
     private fun rtcpReceiveLoop(ctx: TransportSnapshot, sock: DatagramSocket) {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
@@ -1037,6 +1076,7 @@ class CarPlayAudioSender(
                 break
             }
             if (!isSnapshotActive(ctx)) break
+            if (pkt.address != host) continue
 
             rxCount++
             val req = CarPlayAudioResilience.parseRetransmitRequest(buf, pkt.length)
@@ -1054,7 +1094,7 @@ class CarPlayAudioSender(
             var hitsInReq = 0
             for (seq in req.sequences()) {
                 ctx.retransmitRequests.incrementAndGet()
-                if (resendCachedPacket(ctx, seq)) {
+                if (resendCachedPacket(ctx, sock, pkt.address, pkt.port, seq)) {
                     ctx.retransmitHits.incrementAndGet()
                     hitsInReq++
                 } else {
@@ -1065,20 +1105,25 @@ class CarPlayAudioSender(
                 logger.log(
                     "AUDIO",
                     "✓ RTCP retransmit #$rxCount (PT=0x${req.payloadType.toString(16)}, seq=${req.firstSequence}, " +
-                        "cnt=${req.count}, poslano=$hitsInReq/${req.count} → dataPort=${ctx.dataPort}) " +
-                        "od ${pkt.address.hostAddress}:${pkt.port}",
+                        "cnt=${req.count}, poslano=$hitsInReq/${req.count} kao 0xD6 → ${pkt.address.hostAddress}:${pkt.port})",
                 )
             }
         }
     }
 
-    private fun resendCachedPacket(ctx: TransportSnapshot, sequence: Int): Boolean {
+    private fun resendCachedPacket(
+        ctx: TransportSnapshot,
+        ctrlSock: DatagramSocket,
+        targetAddress: InetAddress,
+        targetPort: Int,
+        sequence: Int,
+    ): Boolean {
         val wire = ctx.resendBuffer.lookup(sequence) ?: return false
-        val sock = ctx.dataSock
-        if (!isSnapshotActive(ctx) || sock.isClosed) return false
+        if (!isSnapshotActive(ctx) || ctrlSock.isClosed) return false
+        val response = CarPlayAudioResilience.buildRetransmitResponse(wire)
         return try {
-            synchronized(ctx.dataSendLock) {
-                sock.send(DatagramPacket(wire, wire.size))
+            synchronized(ctx.ctrlSendLock) {
+                ctrlSock.send(DatagramPacket(response, response.size, targetAddress, targetPort))
             }
             true
         } catch (_: Exception) {
@@ -1196,21 +1241,29 @@ class CarPlayAudioSender(
                     "✓ Poslan phase-locked AudioSync #$streamTotal (tok #${ctx.generation}, PT=0xD4, first=$isFirst, rtpTs=$currentTs -> $nextTs)",
                 )
             }
-        } catch (_: PortUnreachableException) {
-            if (ctx.syncUnreachable.compareAndSet(false, true) && isSnapshotActive(ctx)) {
-                logger.log(
-                    "AUDIO",
-                    "BMW controlPort=${ctx.controlPort} vratio ICMP PortUnreachable na 0xD4 (očekivano za type=${ctx.candidate.streamType}) — prestajem slati 0xD4 na taj port",
-                )
-            }
         } catch (e: Exception) {
-            if (isSnapshotActive(ctx) && ctx.streamSyncs.get() == 0L) {
+            if (CarPlayAudioResilience.isPortUnreachableError(e)) {
+                if (ctx.syncUnreachable.compareAndSet(false, true) && isSnapshotActive(ctx)) {
+                    logger.log(
+                        "AUDIO",
+                        "BMW controlPort=${ctx.controlPort} vratio ICMP PortUnreachable/ECONNREFUSED na 0xD4 " +
+                            "(očekivano za type=${ctx.candidate.streamType}) — prestajem slati 0xD4 na taj port",
+                    )
+                }
+            } else if (isSnapshotActive(ctx) && ctx.streamSyncs.get() == 0L) {
                 logger.log("AUDIO", "AudioSync (tok #${ctx.generation}, controlPort=${ctx.controlPort}) napomena: ${e.message}")
             }
         }
     }
 
     // ---- AudioPlaybackCallback: Media Presence, Assistant Temporary Unmute & FM Resume Confirmation ----
+
+    private fun isVoiceCallActive(am: AudioManager): Boolean = runCatching {
+        val mode = am.mode
+        mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_RINGTONE
+    }.getOrDefault(false)
 
     private fun registerPlaybackWatcher() {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -1223,6 +1276,12 @@ class CarPlayAudioSender(
                     usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_GAME
                 }
                 val prevMedia = activeMediaPlayerPresent.getAndSet(hasMedia)
+                if (hasMedia && !isSpotifyWebPlayingProvider()) {
+                    onExternalMediaActive?.invoke()
+                }
+                if (!hasMedia) {
+                    cancelPendingFallbackRetake()
+                }
                 if (carOwnsAudio.get() && prevMedia != hasMedia) {
                     logger.log(
                         "AUDIO",
@@ -1234,7 +1293,8 @@ class CarPlayAudioSender(
                 if (hasMedia && carOwnsAudio.get()) {
                     val nowMs = SystemClock.uptimeMillis()
                     lastMediaActiveSeenAtMs.set(nowMs)
-                    val triggeredByFocusLoss = maybeTriggerConfirmedRetake()
+                    val inCall = isVoiceCallActive(am)
+                    val triggeredByFocusLoss = if (!inCall) maybeTriggerConfirmedRetake() else false
                     if (!triggeredByFocusLoss) {
                         if (shouldTriggerFallbackMediaRetake(
                                 carOwnsAudio = true,
@@ -1244,15 +1304,10 @@ class CarPlayAudioSender(
                                 nowMs = nowMs,
                                 carTookAudioAtMs = carTookAudioAtMs.get(),
                                 lastFallbackRetakeAtMs = lastFallbackRetakeAtMs.get(),
+                                inVoiceCall = inCall,
                             )
                         ) {
-                            lastFallbackRetakeAtMs.set(nowMs)
-                            cancelPendingFocusRearm()
-                            logger.log(
-                                "AUDIO",
-                                "✓ Detektiran novi aktivni medij bez čuvarskog fokusa (sigurnosni povrat) — tražim povrat CarPlay zvuka od BMW-a",
-                            )
-                            onUserMediaPlaybackRequested?.invoke()
+                            scheduleDebouncedFallbackRetake(am)
                         }
                     }
                 }
@@ -1269,6 +1324,41 @@ class CarPlayAudioSender(
         }.onFailure { e ->
             playbackCallback = null
             logger.log("AUDIO", "Napomena: AudioPlaybackCallback nije dostupan (${e.message})")
+        }
+    }
+
+    private fun scheduleDebouncedFallbackRetake(am: AudioManager) {
+        cancelPendingFallbackRetake()
+        val runnable = Runnable {
+            synchronized(focusLock) {
+                pendingFallbackRetake = null
+            }
+            if (!running.get() || !carOwnsAudio.get()) return@Runnable
+            if (holdingPauseFocus.get() || !activeMediaPlayerPresent.get()) return@Runnable
+            if (isVoiceCallActive(am)) return@Runnable
+            val nowMs = SystemClock.uptimeMillis()
+            val lastFb = lastFallbackRetakeAtMs.get()
+            if (lastFb > 0L && (nowMs - lastFb) < FALLBACK_RETAKE_COOLDOWN_MS) return@Runnable
+            lastFallbackRetakeAtMs.set(nowMs)
+            cancelPendingFocusRearm()
+            logger.log(
+                "AUDIO",
+                "✓ Potvrđen kontinuirani aktivni medij (${FALLBACK_RETAKE_DEBOUNCE_MS}ms) bez čuvarskog fokusa (sigurnosni povrat) — tražim povrat CarPlay zvuka od BMW-a",
+            )
+            onUserMediaPlaybackRequested?.invoke()
+        }
+        synchronized(focusLock) {
+            pendingFallbackRetake = runnable
+        }
+        mainHandler.postDelayed(runnable, FALLBACK_RETAKE_DEBOUNCE_MS)
+    }
+
+    private fun cancelPendingFallbackRetake() {
+        val r = synchronized(focusLock) {
+            pendingFallbackRetake.also { pendingFallbackRetake = null }
+        }
+        if (r != null) {
+            mainHandler.removeCallbacks(r)
         }
     }
 
@@ -1291,6 +1381,7 @@ class CarPlayAudioSender(
         }
         if (focusLossRetakeDeadlineMs.compareAndSet(deadline, 0L)) {
             cancelPendingFocusRearm()
+            cancelPendingFallbackRetake()
             logger.log(
                 "AUDIO",
                 "✓ Potvrđen aktivni medij nakon AUDIOFOCUS_LOSS — tražim povrat CarPlay zvuka od BMW-a",
@@ -1301,14 +1392,14 @@ class CarPlayAudioSender(
         return false
     }
 
-    private fun scheduleFocusRearm() {
+    private fun scheduleFocusRearm(delayMs: Long = FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS + FOCUS_REARM_GRACE_MS) {
         cancelPendingFocusRearm()
         val runnable = Runnable {
             synchronized(focusLock) {
                 pendingFocusRearm = null
             }
             if (!running.get() || !carOwnsAudio.get()) return@Runnable
-            if (holdingPauseFocus.get() || activeMediaPlayerPresent.get()) return@Runnable
+            if (holdingPauseFocus.get() || activeMediaPlayerPresent.get() || isSpotifyWebPlayingProvider()) return@Runnable
             val deadline = focusLossRetakeDeadlineMs.get()
             if (deadline > 0L && SystemClock.uptimeMillis() < deadline) return@Runnable
             focusLossRetakeDeadlineMs.set(0L)
@@ -1317,7 +1408,7 @@ class CarPlayAudioSender(
         synchronized(focusLock) {
             pendingFocusRearm = runnable
         }
-        mainHandler.postDelayed(runnable, FOCUS_LOSS_RETAKE_CONFIRM_WINDOW_MS + FOCUS_REARM_GRACE_MS)
+        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun cancelPendingFocusRearm() {
@@ -1491,10 +1582,25 @@ class CarPlayAudioSender(
 
     /**
      * Silently re-arms the guard `AUDIOFOCUS_GAIN` after a 10s confirmation window expired without
-     * active media playback (e.g. stalled/DRM focus grab), WITHOUT sending `KEYCODE_MEDIA_PAUSE`.
+     * active media playback (e.g. stalled/DRM focus grab), WITHOUT sending `KEYCODE_MEDIA_PAUSE`
+     * and WITHOUT interrupting active music or phone calls.
      */
     private fun rearmSilentPauseFocus() {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (isVoiceCallActive(am)) {
+            val attempt = focusRearmRetryCount.incrementAndGet()
+            if (attempt <= MAX_FOCUS_REARM_RETRIES && running.get() && carOwnsAudio.get()) {
+                scheduleFocusRearm(delayMs = FOCUS_REARM_RETRY_DELAY_MS)
+            }
+            return
+        }
+        if (runCatching { am.isMusicActive }.getOrDefault(false) ||
+            activeMediaPlayerPresent.get() ||
+            isSpotifyWebPlayingProvider()
+        ) {
+            logger.log("AUDIO", "Preskačem tihi AudioFocus re-arm jer medij već svira na mobitelu")
+            return
+        }
         runCatching {
             val res: Int
             synchronized(focusLock) {
@@ -1505,10 +1611,22 @@ class CarPlayAudioSender(
                 res = am.requestAudioFocus(req)
                 holdingPauseFocus.set(res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
             }
-            logger.log(
-                "AUDIO",
-                "10s prozor nakon AUDIOFOCUS_LOSS istekao bez medija — ponovno naoružan tihi čuvarski AudioFocus (focus=$res, hold=${holdingPauseFocus.get()})",
-            )
+            if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                focusRearmRetryCount.set(0)
+                logger.log(
+                    "AUDIO",
+                    "Ponovno naoružan tihi čuvarski AudioFocus (focus=$res, hold=true)",
+                )
+            } else {
+                val attempt = focusRearmRetryCount.incrementAndGet()
+                logger.log(
+                    "AUDIO",
+                    "Tihi čuvarski AudioFocus nije odobren (focus=$res, pokušaj #$attempt/$MAX_FOCUS_REARM_RETRIES)",
+                )
+                if (attempt < MAX_FOCUS_REARM_RETRIES && running.get() && carOwnsAudio.get()) {
+                    scheduleFocusRearm(delayMs = FOCUS_REARM_RETRY_DELAY_MS)
+                }
+            }
         }.onFailure { e ->
             logger.log("AUDIO", "Napomena pri ponovnom naoružavanju čuvarskog fokusa: ${e.message}")
         }

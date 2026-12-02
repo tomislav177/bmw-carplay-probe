@@ -5,12 +5,13 @@
     android:layout_height="match_parent"
     android:fitsSystemWindows="true">
 
-    <!-- Empty when idle (0% overhead); hosts background Spotify WebView only during active BMW sessions -->
+    <!-- GONE when idle (0% GPU overhead); hosts compact 1024x600 background Spotify WebView only during active BMW sessions -->
     <io.bimmergestalt.bmwcarplay.spotifyweb.NonInteractiveBgContainer
         android:id="@+id/spotifyBgAnchor"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:alpha="0" />
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:alpha="0"
+        android:visibility="gone" />
 
     <LinearLayout
         android:layout_width="match_parent"

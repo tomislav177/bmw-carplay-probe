@@ -82,7 +82,7 @@ jobs:
           tag_name: latest_build
           name: BMW CarPlay Probe v${{ steps.ver.outputs.version }} (latest_build)
           body: |
-            Automatski izgrađeni Debug APK za **BMW CarPlay Probe v${{ steps.ver.outputs.version }} (Produkcija — OEM CarPlay Dock + stabilnost za put)**.
+            Automatski izgrađeni Debug APK za **BMW CarPlay Probe v${{ steps.ver.outputs.version }} (OEM CarPlay Dock + Spotify Web + stabilnost za duga putovanja i zaštita od zaključavanja)**.
 
             - `applicationId`: `io.bimmergestalt.bmwcarplay`
             - Commit: `${{ github.sha }}`

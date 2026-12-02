@@ -138,4 +138,20 @@ class CarPlayAudioRetakePolicyTest {
             ),
         )
     }
+
+    @Test
+    fun fallbackRetake_suppressedDuringActiveVoiceCall() {
+        assertFalse(
+            CarPlayAudioSender.shouldTriggerFallbackMediaRetake(
+                carOwnsAudio = true,
+                holdingPauseFocus = false,
+                prevMediaActive = false,
+                nowMediaActive = true,
+                nowMs = 32_000L,
+                carTookAudioAtMs = 10_000L,
+                lastFallbackRetakeAtMs = 0L,
+                inVoiceCall = true,
+            ),
+        )
+    }
 }

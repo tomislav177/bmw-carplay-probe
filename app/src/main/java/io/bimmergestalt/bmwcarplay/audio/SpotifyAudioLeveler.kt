@@ -28,13 +28,14 @@ class SpotifyAudioLeveler(
     private val softKneeThreshold: Float = DEFAULT_SOFT_KNEE_THRESHOLD,
 ) {
     companion object {
-        const val DEFAULT_TARGET_GAIN = 1.75f          // +4.86 dB
-        const val DEFAULT_PEAK_CEILING = 29_000f       // -1.06 dBFS headroom target
+        const val DEFAULT_TARGET_GAIN = 1.75f           // +4.86 dB
+        const val DEFAULT_PEAK_CEILING = 29_000f        // -1.06 dBFS headroom target
         const val DEFAULT_SOFT_KNEE_THRESHOLD = 28_000f // -1.36 dBFS linear region ceiling
         const val HARD_CEILING = 32_760f
-        private const val SILENCE_PEAK_THRESHOLD = 48
-        private const val SILENCE_RESET_FRAMES = 70    // ~1.5 s silence resets track gain ceiling
-        private const val GAIN_RELEASE_STEP = 0.0025f  // ~6 s smooth release prevents audible pumping
+        internal const val SILENCE_PEAK_THRESHOLD = 48
+        private const val SILENCE_RESET_FRAMES = 70     // ~1.5 s silence resets track gain ceiling
+        private const val GAIN_RELEASE_STEP = 0.0012f   // ~13 s ultra-slow release avoids pumping on hot masters
+        private const val FAST_ATTACK_STEREO_FRAMES = 64 // ~1.33 ms downward transient protection at 48 kHz
         private const val BYPASS_EPSILON = 0.002f
     }
 
@@ -54,9 +55,10 @@ class SpotifyAudioLeveler(
     }
 
     /**
-     * Processes one 16-bit signed little-endian PCM frame in-place and returns the resulting peak
-     * amplitude (`0..32768`). When [spotifyWebActive] is `false` and gain has returned to `1.0×`,
-     * returns [rawPeak] immediately without modifying a single byte.
+     * Processes one 16-bit signed little-endian stereo PCM frame in-place and returns the resulting
+     * peak amplitude (`0..32768`). When [spotifyWebActive] is `false` and gain has returned to
+     * `1.0×` — or when the frame is digital silence / noise floor (`rawPeak <= 48`) — returns
+     * [rawPeak] immediately without modifying a single byte.
      */
     fun processFrameInPlace(
         pcmBytes: ByteArray,
@@ -89,14 +91,17 @@ class SpotifyAudioLeveler(
             if (consecutiveSilentFrames >= SILENCE_RESET_FRAMES) {
                 trackGainCap = targetGain
             }
+            // Noise gate: never lift near-zero silence/hiss by +4.86 dB during track pauses/fade-outs
+            currentGain = trackGainCap.coerceIn(1.0f, targetGain)
+            return rawPeak
         } else {
             consecutiveSilentFrames = 0
             val safeGain = (peakCeiling / rawPeak.toFloat()).coerceIn(1.0f, targetGain)
             if (safeGain < trackGainCap) {
-                // Fast downward attack protects hot masters immediately
+                // Immediate cap downward protects hot masters without pumping
                 trackGainCap = safeGain
             } else if (trackGainCap < targetGain) {
-                // Ultra-slow release avoids pumping on dynamic passages
+                // Ultra-slow release avoids verse/chorus pumping on dynamic masters
                 trackGainCap = minOf(targetGain, trackGainCap + GAIN_RELEASE_STEP)
             }
         }
@@ -120,32 +125,56 @@ class SpotifyAudioLeveler(
         endGain: Float,
     ): Int {
         val byteLimit = (length.coerceAtMost(pcmBytes.size) / 2) * 2
-        val sampleCount = byteLimit / 2
-        if (sampleCount <= 0) return 0
+        if (byteLimit <= 0) return 0
 
-        val gainStep = (endGain - startGain) / sampleCount.toFloat()
+        val stereoFrames = byteLimit / 4
+        // Fast downward attack (~1.33 ms) protects sudden loud hits from overdriving the soft limiter;
+        // upward release spans the entire frame for seamless transparency.
+        val rampFrames = if (endGain < startGain) {
+            minOf(stereoFrames, FAST_ATTACK_STEREO_FRAMES).coerceAtLeast(1)
+        } else {
+            stereoFrames.coerceAtLeast(1)
+        }
+        val gainStep = (endGain - startGain) / rampFrames.toFloat()
+
         var gain = startGain
         var outPeak = 0
+        var frameIdx = 0
         var i = 0
-        while (i < byteLimit) {
-            val lo = pcmBytes[i].toInt() and 0xFF
-            val hi = pcmBytes[i + 1].toInt()
-            val sample = (hi shl 8) or lo
+        while (i + 3 < byteLimit) {
+            // Apply identical gain to both Left and Right channels of each stereo sample instant
+            val lOut = scaleAndLimitSample(pcmBytes, i, gain)
+            val rOut = scaleAndLimitSample(pcmBytes, i + 2, gain)
+            val lMag = abs(lOut)
+            val rMag = abs(rOut)
+            if (lMag > outPeak) outPeak = lMag
+            if (rMag > outPeak) outPeak = rMag
 
-            val scaled = sample.toFloat() * gain
-            val limited = softLimit(scaled)
-            val outSample = limited.roundToInt().coerceIn(-32768, 32767)
-
-            pcmBytes[i] = (outSample and 0xFF).toByte()
-            pcmBytes[i + 1] = ((outSample ushr 8) and 0xFF).toByte()
-
-            val mag = abs(outSample)
-            if (mag > outPeak) outPeak = mag
-
-            gain += gainStep
-            i += 2
+            frameIdx++
+            gain = if (frameIdx < rampFrames) gain + gainStep else endGain
+            i += 4
+        }
+        // Handle trailing single mono sample if a caller passes an odd-sample buffer
+        if (i + 1 < byteLimit) {
+            val mOut = scaleAndLimitSample(pcmBytes, i, endGain)
+            val mMag = abs(mOut)
+            if (mMag > outPeak) outPeak = mMag
         }
         return outPeak
+    }
+
+    private fun scaleAndLimitSample(pcmBytes: ByteArray, offset: Int, gain: Float): Int {
+        val lo = pcmBytes[offset].toInt() and 0xFF
+        val hi = pcmBytes[offset + 1].toInt()
+        val sample = (hi shl 8) or lo
+
+        val scaled = sample.toFloat() * gain
+        val limited = softLimit(scaled)
+        val outSample = limited.roundToInt().coerceIn(-32768, 32767)
+
+        pcmBytes[offset] = (outSample and 0xFF).toByte()
+        pcmBytes[offset + 1] = ((outSample ushr 8) and 0xFF).toByte()
+        return outSample
     }
 
     internal fun softLimit(value: Float): Float {

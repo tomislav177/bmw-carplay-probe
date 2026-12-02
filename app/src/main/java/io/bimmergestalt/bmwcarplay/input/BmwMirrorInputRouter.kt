@@ -310,6 +310,7 @@ class BmwMirrorInputRouter(
                 webPlaying = host.isPlaying,
                 webUiVisible = host.isUiVisible,
                 externalMusicActive = externalMusicActive,
+                webWasLastActivePlayer = host.wasLastMediaPlayer,
             )
         ) {
             if (host.sendMediaCommand(webCmd, labelHr)) {

@@ -33,6 +33,7 @@ class BluetoothProfileGuard(
     private val logger: DiagnosticLogger,
 ) {
     private val proxies = HashMap<Int, BluetoothProfile>()
+    private val guardGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     private fun watchedProfiles(): List<Int> = buildList {
         add(BluetoothProfile.HEADSET)
@@ -181,6 +182,7 @@ class BluetoothProfileGuard(
      * Releases all cached BluetoothProfile proxies cleanly when the diagnostic session stops.
      */
     fun close() {
+        guardGen.incrementAndGet()
         val adapter = bluetoothAdapter()
         val snapshot: List<Pair<Int, BluetoothProfile>>
         synchronized(proxies) {
@@ -203,13 +205,19 @@ class BluetoothProfileGuard(
             return null
         }
         val adapter = bluetoothAdapter() ?: return null
+        val myGen = guardGen.get()
         val latch = CountDownLatch(1)
         val ref = AtomicReference<BluetoothProfile?>(null)
+        val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
         val ok = runCatching {
             adapter.getProfileProxy(
                 context.applicationContext,
                 object : BluetoothProfile.ServiceListener {
                     override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                        if (abandoned.get() || guardGen.get() != myGen) {
+                            runCatching { adapter.closeProfileProxy(profile, proxy) }
+                            return
+                        }
                         ref.set(proxy)
                         latch.countDown()
                     }
@@ -223,10 +231,30 @@ class BluetoothProfileGuard(
             )
         }.getOrDefault(false)
         if (!ok) return null
-        if (!latch.await(1_200L, TimeUnit.MILLISECONDS)) return null
+        val completed = runCatching { latch.await(1_200L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!completed) {
+            abandoned.set(true)
+            ref.getAndSet(null)?.let { lateProxy ->
+                runCatching { adapter.closeProfileProxy(profileId, lateProxy) }
+            }
+            return null
+        }
         val obtained = ref.get() ?: return null
+        var displaced: BluetoothProfile? = null
+        var stale = false
         synchronized(proxies) {
-            proxies[profileId] = obtained
+            if (guardGen.get() != myGen) {
+                stale = true
+            } else {
+                displaced = proxies.put(profileId, obtained)
+            }
+        }
+        if (stale) {
+            runCatching { adapter.closeProfileProxy(profileId, obtained) }
+            return null
+        }
+        if (displaced != null && displaced !== obtained) {
+            runCatching { adapter.closeProfileProxy(profileId, displaced) }
         }
         return obtained
     }

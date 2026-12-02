@@ -46,15 +46,19 @@ class AudioOwnershipStateMachine(
         data object RetakeAudioAndReopenStream : Action()
     }
 
+    @Volatile
     var takenByCar: Boolean = false
         private set
 
+    @Volatile
     var borrowedByCar: Boolean = false
         private set
 
+    @Volatile
     var reclaimPending: Boolean = false
         private set
 
+    @Volatile
     var audioStreamOpen: Boolean = carPlayAudioConfigured
         private set
 

@@ -94,4 +94,34 @@ class SpotifyAudioLevelerTest {
         assertTrue(extremePos > 28_000f && extremePos < SpotifyAudioLeveler.HARD_CEILING)
         assertEquals(extremePos, abs(extremeNeg), 0.01f)
     }
+
+    @Test
+    fun noiseGateLeavesSilenceAndNearZeroFramesUntouched() {
+        val leveler = SpotifyAudioLeveler()
+        val floor = makeConstantPcm16(32)
+        val floorCopy = floor.copyOf()
+
+        val peak = leveler.processFrameInPlace(floorCopy, floorCopy.size, rawPeak = 32, spotifyWebActive = true)
+        assertEquals(32, peak)
+        assertArrayEquals(floor, floorCopy)
+    }
+
+    @Test
+    fun stereoPairsReceiveIdenticalGainAndHandleShortMinValueSafely() {
+        val leveler = SpotifyAudioLeveler()
+        val frame = makeConstantPcm16(10_000, sampleCount = 256)
+        leveler.processFrameInPlace(frame, frame.size, rawPeak = 10_000, spotifyWebActive = true)
+        for (i in 0 until frame.size step 4) {
+            val l = ((frame[i + 1].toInt()) shl 8) or (frame[i].toInt() and 0xFF)
+            val r = ((frame[i + 3].toInt()) shl 8) or (frame[i + 2].toInt() and 0xFF)
+            assertEquals("Stereo pair at byte $i must share identical gain", l, r)
+        }
+
+        // Short.MIN_VALUE (-32768) must never overflow or flip sign
+        val minBuf = makeConstantPcm16(Short.MIN_VALUE, sampleCount = 256)
+        val outPeak = leveler.processFrameInPlace(minBuf, minBuf.size, rawPeak = 32_768, spotifyWebActive = true)
+        assertTrue("Expected positive peak <= 32760, got $outPeak", outPeak in 28_000..32_760)
+        val lastSample = ((minBuf[minBuf.size - 1].toInt()) shl 8) or (minBuf[minBuf.size - 2].toInt() and 0xFF)
+        assertTrue("Negative extreme must stay negative, got $lastSample", lastSample < 0)
+    }
 }

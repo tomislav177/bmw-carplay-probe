@@ -436,8 +436,9 @@ class MainActivity : AppCompatActivity() {
                 .setTitle(R.string.dialog_spotify_logout_title)
                 .setMessage(R.string.dialog_spotify_logout_msg)
                 .setPositiveButton(R.string.btn_spotify_logout) { _, _ ->
+                    val appCtx = applicationContext
                     app.spotifyWebHost.clearLoginSession {
-                        Toast.makeText(this, "Spotify Web sesija je odjavljena", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(appCtx, "Spotify Web sesija je odjavljena", Toast.LENGTH_SHORT).show()
                     }
                 }
                 .setNegativeButton(R.string.btn_cancel, null)
@@ -805,6 +806,9 @@ class MainActivity : AppCompatActivity() {
         binding.switchKeepScreenOn.setOnCheckedChangeListener { _, checked ->
             app.prefs.keepScreenOn = checked
             applyKeepScreenOn(checked)
+            if (app.orchestrator.state.value.isRunning) {
+                ProbeForegroundService.updateKeepScreenOn(this, checked)
+            }
         }
 
         binding.switchReplyAudioChangeModes.isChecked = app.prefs.replyToAudioChangeModes
@@ -894,17 +898,32 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCopyLog.setOnClickListener {
-            val text = app.logger.readCurrentSessionText()
-            copyToClipboard("BMW CarPlay Probe log", text)
-            Toast.makeText(this, "Dijagnostički log kopiran (${text.length} znakova)", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    app.logger.readCurrentSessionTailForClipboard()
+                }
+                if (isFinishing || isDestroyed) return@launch
+                copyToClipboard("BMW CarPlay Probe log", text)
+                Toast.makeText(this@MainActivity, "Dijagnostički log kopiran (${text.length} znakova)", Toast.LENGTH_SHORT).show()
+            }
         }
 
         binding.btnShareLog.setOnClickListener {
-            val currentFile = app.logger.getCurrentSessionFile()
-            if (currentFile != null && currentFile.exists()) {
-                shareLogFile(currentFile)
-            } else {
-                shareLogText(app.logger.readCurrentSessionText())
+            lifecycleScope.launch {
+                val currentFile = withContext(Dispatchers.IO) {
+                    app.logger.getCurrentSessionFileFlushed()
+                }
+                if (isFinishing || isDestroyed) return@launch
+                if (currentFile != null && currentFile.exists()) {
+                    shareLogFile(currentFile)
+                } else {
+                    val fallbackText = withContext(Dispatchers.IO) {
+                        app.logger.readCurrentSessionTailForClipboard()
+                    }
+                    if (!isFinishing && !isDestroyed) {
+                        shareLogText(fallbackText)
+                    }
+                }
             }
         }
 
@@ -1232,24 +1251,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSingleSessionViewer(file: File) {
-        val content = app.logger.readSessionFile(file)
-        val preview = if (content.length > 30_000) {
-            "… (prikazano zadnjih 30 000 znakova; Podijeli šalje cijelu datoteku)\n\n" +
-                content.takeLast(30_000)
-        } else {
-            content
-        }
-
-        MaterialAlertDialogBuilder(this)
-            .setTitle(file.name)
-            .setMessage(preview)
-            .setPositiveButton(R.string.btn_share_log) { _, _ -> shareLogFile(file) }
-            .setNeutralButton(R.string.btn_copy_log) { _, _ ->
-                copyToClipboard(file.name, content)
-                Toast.makeText(this, "Sesija ${file.name} kopirana", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val preview = withContext(Dispatchers.IO) {
+                app.logger.readSessionFileTail(file, maxChars = 30_000)
             }
-            .setNegativeButton("Zatvori", null)
-            .show()
+            if (isFinishing || isDestroyed) return@launch
+
+            MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle(file.name)
+                .setMessage(preview)
+                .setPositiveButton(R.string.btn_share_log) { _, _ -> shareLogFile(file) }
+                .setNeutralButton(R.string.btn_copy_log) { _, _ ->
+                    lifecycleScope.launch {
+                        val copyText = withContext(Dispatchers.IO) {
+                            app.logger.readSessionFileTail(file)
+                        }
+                        if (!isFinishing && !isDestroyed) {
+                            copyToClipboard(file.name, copyText)
+                            Toast.makeText(this@MainActivity, "Sesija ${file.name} kopirana", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                .setNegativeButton("Zatvori", null)
+                .show()
+        }
     }
 
     private fun shareLogFile(file: File) {
@@ -1267,7 +1292,14 @@ class MainActivity : AppCompatActivity() {
             }
             startActivity(Intent.createChooser(intent, "Podijeli dijagnostički log"))
         } catch (e: Exception) {
-            shareLogText(app.logger.readSessionFile(file))
+            lifecycleScope.launch {
+                val fallback = withContext(Dispatchers.IO) {
+                    app.logger.readSessionFileTail(file)
+                }
+                if (!isFinishing && !isDestroyed) {
+                    shareLogText(fallback)
+                }
+            }
         }
     }
 

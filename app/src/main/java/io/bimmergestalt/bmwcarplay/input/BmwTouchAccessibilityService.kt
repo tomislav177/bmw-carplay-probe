@@ -5,16 +5,23 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
+import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Display
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Lightweight Android AccessibilityService enabling live BMW touchscreen & iDrive back-channel
@@ -27,13 +34,17 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Background Activity Launch (BAL)-exempt app launching when tapping icons in the BMW CarPlay Dock.
  * - Passive foreground package tracking (`TYPE_WINDOW_STATE_CHANGED`) so the CarPlay Dock highlights
  *   the currently active app. Does NOT inspect window text/content (`canRetrieveWindowContent=false`).
+ * - Zero-interference `1×1` transparent `TYPE_ACCESSIBILITY_OVERLAY` with `FLAG_KEEP_SCREEN_ON`
+ *   during active BMW road-trip sessions so Samsung One UI never dims or locks the phone while
+ *   TuneIn, Spotify, NewPipe, Radarbot, or Home screen is in the foreground.
  */
 class BmwTouchAccessibilityService : AccessibilityService() {
 
     companion object {
-        @Volatile
-        var instance: BmwTouchAccessibilityService? = null
-            private set
+        private val instanceRef = AtomicReference<WeakReference<BmwTouchAccessibilityService>?>(null)
+
+        val instance: BmwTouchAccessibilityService?
+            get() = instanceRef.get()?.get()
 
         private val _isActive = MutableStateFlow(false)
         val isActive: StateFlow<Boolean> = _isActive.asStateFlow()
@@ -44,15 +55,27 @@ class BmwTouchAccessibilityService : AccessibilityService() {
         private val _foregroundPackage = MutableStateFlow<String?>(null)
         val foregroundPackage: StateFlow<String?> = _foregroundPackage.asStateFlow()
 
+        private val desiredKeepScreenOn = AtomicBoolean(false)
+
         @Volatile
         private var diagnosticLogger: DiagnosticLogger? = null
 
         fun attachLogger(logger: DiagnosticLogger?) {
             diagnosticLogger = logger
         }
+
+        /**
+         * Enables or disables the transparent `FLAG_KEEP_SCREEN_ON` accessibility overlay across
+         * all apps during an active BMW CarPlay session. Safe to call from any thread.
+         */
+        fun setKeepScreenOnOverlay(enabled: Boolean) {
+            desiredKeepScreenOn.set(enabled)
+            instance?.applyKeepScreenOnOverlayAsync(enabled)
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var keepScreenOnOverlayView: View? = null
     private var currentStroke: GestureDescription.StrokeDescription? = null
     private var lastStrokeEndX: Float = 0f
     private var lastStrokeEndY: Float = 0f
@@ -101,7 +124,7 @@ class BmwTouchAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instance = this
+        instanceRef.set(WeakReference(this))
         val caps = runCatching { serviceInfo?.capabilities ?: 0 }.getOrDefault(0)
         val hasGestures = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
         _canPerformGestures.value = hasGestures
@@ -113,6 +136,9 @@ class BmwTouchAccessibilityService : AccessibilityService() {
             "DODIR",
             "✓ Usluga Pristupačnosti spojena (canPerformGestures=$hasGestures, caps=0x${caps.toString(16)})",
         )
+        if (desiredKeepScreenOn.get()) {
+            applyKeepScreenOnOverlayOnMain(true)
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -318,11 +344,58 @@ class BmwTouchAccessibilityService : AccessibilityService() {
             }
         }
 
+    private fun applyKeepScreenOnOverlayAsync(enabled: Boolean) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyKeepScreenOnOverlayOnMain(enabled)
+        } else {
+            mainHandler.post { applyKeepScreenOnOverlayOnMain(enabled) }
+        }
+    }
+
+    private fun applyKeepScreenOnOverlayOnMain(enabled: Boolean) {
+        val wm = getSystemService(WindowManager::class.java) ?: return
+        if (enabled) {
+            if (keepScreenOnOverlayView != null) return
+            runCatching {
+                val view = View(this).apply {
+                    alpha = 0f
+                    isClickable = false
+                    isFocusable = false
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                val lp = WindowManager.LayoutParams(
+                    1,
+                    1,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    title = "BMWCarPlayKeepScreenOn"
+                }
+                wm.addView(view, lp)
+                keepScreenOnOverlayView = view
+            }.onFailure { e ->
+                diagnosticLogger?.log("DODIR", "Napomena: keep-screen-on overlay nije dodan (${e.message})")
+            }
+        } else {
+            val view = keepScreenOnOverlayView ?: return
+            keepScreenOnOverlayView = null
+            runCatching { wm.removeViewImmediate(view) }
+        }
+    }
+
     private fun cleanupState() {
+        mainHandler.removeCallbacksAndMessages(null)
+        applyKeepScreenOnOverlayOnMain(false)
         currentStroke = null
         gestureEngine.reset()
-        if (instance === this) {
-            instance = null
+        val current = instanceRef.get()
+        if (current?.get() === this) {
+            instanceRef.compareAndSet(current, null)
         }
         _isActive.value = false
         _canPerformGestures.value = false

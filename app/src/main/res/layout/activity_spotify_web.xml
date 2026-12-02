@@ -114,6 +114,18 @@
         android:textSize="12sp"
         android:visibility="gone" />
 
+    <TextView
+        android:id="@+id/txtSpotifyLoginHint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#153224"
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="6dp"
+        android:text="@string/spotify_web_login_hint"
+        android:textColor="#D1FAE5"
+        android:textSize="11sp"
+        android:visibility="gone" />
+
     <FrameLayout
         android:id="@+id/spotifyWebContainer"
         android:layout_width="match_parent"

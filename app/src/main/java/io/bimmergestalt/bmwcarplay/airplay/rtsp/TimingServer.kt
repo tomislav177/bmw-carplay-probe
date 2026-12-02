@@ -30,8 +30,9 @@ class TimingServer(
     @Synchronized
     fun start(carNetwork: Network): Int {
         stop()
+        var s: DatagramSocket? = null
         return try {
-            val s = DatagramSocket().apply {
+            s = DatagramSocket().apply {
                 reuseAddress = true
                 runCatching { trafficClass = DSCP_EF_TRAFFIC_CLASS }
             }
@@ -41,12 +42,15 @@ class TimingServer(
             replyCount.set(0L)
             val port = s.localPort
             logger.log("TIMING", "NTP TimingServer pokrenut na carNetwork UDP portu $port")
-            Thread({ receiveLoop(s) }, "airplay-timing").apply {
+            val activeSock = s
+            Thread({ receiveLoop(activeSock) }, "airplay-timing").apply {
                 isDaemon = true
                 start()
             }
             port
         } catch (e: Exception) {
+            runCatching { s?.close() }
+            socket = null
             logger.log("TIMING", "GREŠKA pri pokretanju TimingServer-a: ${e.message}")
             0
         }
@@ -62,12 +66,18 @@ class TimingServer(
     private fun receiveLoop(s: DatagramSocket) {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         val buf = ByteArray(256)
-        while (running.get()) {
+        var transientErrors = 0
+        while (running.get() && !s.isClosed) {
             val pkt = DatagramPacket(buf, buf.size)
             try {
                 s.receive(pkt)
-            } catch (_: Exception) {
-                break
+            } catch (e: Exception) {
+                if (!running.get() || s.isClosed) break
+                transientErrors++
+                if (transientErrors <= 5) {
+                    logger.log("TIMING", "Prolazna greška pri čitanju NTP paketa #$transientErrors: ${e.message}")
+                }
+                continue
             }
             val req = buf.copyOfRange(0, pkt.length)
             val arrival = System.nanoTime()

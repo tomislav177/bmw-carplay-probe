@@ -78,6 +78,7 @@ class AirPlayMdnsBrowser(
             }
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (!running.get()) return
                 logger.log(
                     "MDNS-AIRPLAY",
                     "Pronađen servis: \"${serviceInfo.serviceName}\" (${serviceInfo.serviceType}) — razrješavam adrese i TXT...",
@@ -86,6 +87,7 @@ class AirPlayMdnsBrowser(
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                if (!running.get()) return
                 logger.log("MDNS-AIRPLAY", "Servis nestao s mreže: ${serviceInfo.serviceName}")
             }
         }
@@ -124,16 +126,19 @@ class AirPlayMdnsBrowser(
         discoveryListener = null
     }
 
+    @Synchronized
     private fun resolveServiceCompat(
         serviceInfo: NsdServiceInfo,
         carNetInfoProvider: () -> CarWifiConnector.CarNetworkInfo,
     ) {
+        if (!running.get()) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && serviceInfo.network == null) {
             serviceInfo.network = carNetInfoProvider().network
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val cb = object : NsdManager.ServiceInfoCallback {
                 override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                    if (!running.get()) return
                     logger.log(
                         "MDNS-AIRPLAY",
                         "registerServiceInfoCallback greška ($errorCode) za ${serviceInfo.serviceName} — fallback na resolveService",
@@ -142,6 +147,7 @@ class AirPlayMdnsBrowser(
                 }
 
                 override fun onServiceUpdated(resolvedInfo: NsdServiceInfo) {
+                    if (!running.get()) return
                     runCatching {
                         handleResolvedInfo(resolvedInfo, carNetInfoProvider())
                     }.onFailure { e ->
@@ -150,6 +156,7 @@ class AirPlayMdnsBrowser(
                 }
 
                 override fun onServiceLost() {
+                    if (!running.get()) return
                     logger.log("MDNS-AIRPLAY", "ServiceInfoCallback: servis ${serviceInfo.serviceName} izgubljen")
                 }
 
@@ -160,7 +167,9 @@ class AirPlayMdnsBrowser(
                 nsdManager.registerServiceInfoCallback(serviceInfo, executor, cb)
             } catch (e: Exception) {
                 activeInfoCallbacks.remove(cb)
-                resolveLegacy(serviceInfo, carNetInfoProvider, attemptsLeft = 3)
+                if (running.get()) {
+                    resolveLegacy(serviceInfo, carNetInfoProvider, attemptsLeft = 3)
+                }
             }
         } else {
             resolveLegacy(serviceInfo, carNetInfoProvider, attemptsLeft = 3)
@@ -173,8 +182,10 @@ class AirPlayMdnsBrowser(
         carNetInfoProvider: () -> CarWifiConnector.CarNetworkInfo,
         attemptsLeft: Int,
     ) {
+        if (!running.get()) return
         val listener = object : NsdManager.ResolveListener {
             override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                if (!running.get()) return
                 if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE && attemptsLeft > 1 && running.get()) {
                     executor.execute {
                         try {
@@ -190,6 +201,7 @@ class AirPlayMdnsBrowser(
             }
 
             override fun onServiceResolved(info: NsdServiceInfo) {
+                if (!running.get()) return
                 runCatching {
                     handleResolvedInfo(info, carNetInfoProvider())
                 }.onFailure { e ->

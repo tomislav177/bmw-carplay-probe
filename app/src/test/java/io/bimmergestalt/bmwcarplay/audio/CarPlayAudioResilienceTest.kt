@@ -2,14 +2,19 @@ package io.bimmergestalt.bmwcarplay.audio
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.net.PortUnreachableException
+import java.net.SocketException
 
 class CarPlayAudioResilienceTest {
 
     @Test
-    fun parseRetransmitRequest_parsesStandard0xD5And0xD6WithWrapAndClamp() {
+    fun parseRetransmitRequest_parsesStrict0xD5WithWrapAndClampAndRejects0xD6OrZeroCount() {
         // 8-byte RTCP retransmit request: V=2 (0x80), PT=0xD5, len=0x0001, seq=0xFFFE, count=4
         val reqD5 = byteArrayOf(
             0x80.toByte(),
@@ -28,10 +33,10 @@ class CarPlayAudioResilienceTest {
         assertEquals(4, parsed.count)
         assertArrayEquals(intArrayOf(0xFFFE, 0xFFFF, 0x0000, 0x0001), parsed.sequences())
 
-        // 0xD6 variant with excessive count is clamped to MAX_RETRANSMIT_BURST (16)
-        val reqD6 = byteArrayOf(
+        // Excessive count on 0xD5 is clamped to MAX_RETRANSMIT_BURST (16)
+        val reqBurst = byteArrayOf(
             0x80.toByte(),
-            0xD6.toByte(),
+            0xD5.toByte(),
             0x00,
             0x01,
             0x01,
@@ -39,15 +44,46 @@ class CarPlayAudioResilienceTest {
             0x00,
             0x64,
         )
-        val parsedD6 = CarPlayAudioResilience.parseRetransmitRequest(reqD6)
-        assertNotNull(parsedD6)
-        assertEquals(0xD6, parsedD6!!.payloadType)
-        assertEquals(0x0123, parsedD6.firstSequence)
-        assertEquals(CarPlayAudioResilience.MAX_RETRANSMIT_BURST, parsedD6.count)
+        val parsedBurst = CarPlayAudioResilience.parseRetransmitRequest(reqBurst)
+        assertNotNull(parsedBurst)
+        assertEquals(0x0123, parsedBurst!!.firstSequence)
+        assertEquals(CarPlayAudioResilience.MAX_RETRANSMIT_BURST, parsedBurst.count)
 
-        // Zero count defaults safely to 1 packet
+        // 0xD6 is AirTunes Retransmit Response, NOT Request -> must return null
+        val respD6 = byteArrayOf(
+            0x80.toByte(),
+            0xD6.toByte(),
+            0x00,
+            0x01,
+            0x01,
+            0x23,
+            0x00,
+            0x01,
+        )
+        assertNull(CarPlayAudioResilience.parseRetransmitRequest(respD6))
+
+        // Zero count is malformed -> must return null
         val reqZeroCount = byteArrayOf(0x80.toByte(), 0xD5.toByte(), 0x00, 0x01, 0x00, 0x2A, 0x00, 0x00)
-        assertEquals(1, CarPlayAudioResilience.parseRetransmitRequest(reqZeroCount)?.count)
+        assertNull(CarPlayAudioResilience.parseRetransmitRequest(reqZeroCount))
+    }
+
+    @Test
+    fun buildRetransmitResponse_prependsAirTunes0xD6Header() {
+        val origWire = byteArrayOf(0x80.toByte(), 0x66, 0x00, 0x07, 0xAA.toByte(), 0xBB.toByte())
+        val wrapped = CarPlayAudioResilience.buildRetransmitResponse(origWire)
+        assertArrayEquals(
+            byteArrayOf(0x80.toByte(), 0xD6.toByte(), 0x00, 0x00, 0x80.toByte(), 0x66, 0x00, 0x07, 0xAA.toByte(), 0xBB.toByte()),
+            wrapped,
+        )
+    }
+
+    @Test
+    fun isPortUnreachableError_matchesPortUnreachableAndAndroid17Econnrefused() {
+        assertTrue(CarPlayAudioResilience.isPortUnreachableError(PortUnreachableException("ICMP Port Unreachable")))
+        assertTrue(CarPlayAudioResilience.isPortUnreachableError(SocketException("sendto failed: ECONNREFUSED (Connection refused)")))
+        assertTrue(CarPlayAudioResilience.isPortUnreachableError(IOException("wrap", SocketException("ECONNREFUSED"))))
+        assertFalse(CarPlayAudioResilience.isPortUnreachableError(IOException("Network is unreachable")))
+        assertFalse(CarPlayAudioResilience.isPortUnreachableError(null))
     }
 
     @Test
@@ -93,7 +129,7 @@ class CarPlayAudioResilienceTest {
     }
 
     @Test
-    fun audioPacerPolicy_keepsExactNominalCadenceAndGentlyTrimsBursts() {
+    fun audioPacerPolicy_keepsExactNominalCadenceAndPreventsModerateStallBurstDumps() {
         val nominal = AudioPacerPolicy.nominalIntervalNs(sampleRate = 48_000, samplesPerFrame = 1024)
         assertEquals(21_333_333L, nominal)
 
@@ -111,6 +147,11 @@ class CarPlayAudioResilienceTest {
         val t0 = 1_000_000_000L
         assertEquals(t0 + nominal, AudioPacerPolicy.nextDeadlineNanos(0L, t0, nominal))
         assertEquals(t0 + 2 * nominal, AudioPacerPolicy.nextDeadlineNanos(t0 + nominal, t0 + nominal + 500_000L, nominal))
+
+        // Moderate stall (70 ms behind prevDeadline, < 120 ms resync) enforces 0.75*interval spacing floor (no 0ms burst!)
+        val modStallNow = t0 + 70_000_000L
+        val modNext = AudioPacerPolicy.nextDeadlineNanos(t0, modStallNow, nominal)
+        assertEquals(modStallNow + (nominal * 3L) / 4L, modNext)
 
         // Severe OS stall (>120 ms behind) re-anchors to now + interval to prevent burst storms
         val stalledNow = t0 + 500_000_000L

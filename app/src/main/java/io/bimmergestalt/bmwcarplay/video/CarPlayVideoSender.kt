@@ -77,6 +77,9 @@ class CarPlayVideoSender(
     @Volatile
     private var inputSurface: Surface? = null
 
+    @Volatile
+    private var drainThread: Thread? = null
+
     private var frameCounter = 0L
     private val aesStream: AirPlayCrypto.Aes128CtrStream? =
         (frameCipher as? FrameCipher.AesCtr)?.let { AirPlayCrypto.Aes128CtrStream(it.key, it.iv) }
@@ -126,7 +129,7 @@ class CarPlayVideoSender(
             return false
         }
         return try {
-            val codec = configureEncoder()
+            val (codec, configuredCbr) = configureEncoder()
             val surface = codec.createInputSurface()
             codec.start()
             encoder = codec
@@ -134,15 +137,16 @@ class CarPlayVideoSender(
             running.set(true)
             lastKeepAliveAtMs = SystemClock.uptimeMillis()
 
+            val rateModeLabel = if (configuredCbr) "CBR" else "VBR (fallback)"
             logger.log(
                 "VIDEO",
                 "✓ H.264 MediaCodec aktivan: ${width}×${height} @ ${targetFps}fps, " +
-                    "${VIDEO_BITRATE_BPS / 1_000_000.0} Mbps CBR, I=${I_FRAME_INTERVAL_SEC}s, BT.709 Limited, B-frames=0, " +
+                    "${VIDEO_BITRATE_BPS / 1_000_000.0} Mbps $rateModeLabel, I=${I_FRAME_INTERVAL_SEC}s, BT.709 Limited, B-frames=0, " +
                     "keepAlive=${if (keepAliveWithStats) "opcode=5 (bplist stats)" else "opcode=2 (prazno)"}",
             )
             onSurfaceReady(surface)
 
-            Thread({ drainLoop() }, "carplay-video-drain").apply {
+            drainThread = Thread({ drainLoop() }, "carplay-video-drain").apply {
                 isDaemon = true
                 start()
             }
@@ -171,16 +175,23 @@ class CarPlayVideoSender(
     @Synchronized
     fun stop() {
         running.set(false)
+        // Close socket first to unblock any pending TCP write in drainLoop
+        runCatching { socket?.close() }
+        socket = null
+        val t = drainThread
+        drainThread = null
+        if (t != null && t !== Thread.currentThread()) {
+            t.interrupt()
+            runCatching { t.join(250L) }
+        }
         runCatching { encoder?.stop() }
         runCatching { encoder?.release() }
         encoder = null
         runCatching { inputSurface?.release() }
         inputSurface = null
-        runCatching { socket?.close() }
-        socket = null
     }
 
-    private fun configureEncoder(): MediaCodec {
+    private fun configureEncoder(): Pair<MediaCodec, Boolean> {
         val fullFormat = buildBaseFormat().apply {
             runCatching { setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) }
             runCatching { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) }
@@ -192,7 +203,7 @@ class CarPlayVideoSender(
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         return try {
             codec.configure(fullFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            codec
+            codec to true
         } catch (e: Exception) {
             logger.log("VIDEO", "Upozorenje: puni MediaFormat odbijen (${e.message}) — pokušavam osnovni AVC profil bez KEY_LEVEL/CBR")
             runCatching { codec.release() }
@@ -202,7 +213,7 @@ class CarPlayVideoSender(
                 runCatching { setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US) }
             }
             fallbackCodec.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            fallbackCodec
+            fallbackCodec to false
         }
     }
 

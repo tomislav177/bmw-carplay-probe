@@ -37,7 +37,8 @@ class VirtualIap2Tunnel(
     private val sendViaControl: (data: ByteArray, label: String) -> Boolean,
     private val sendViaEvent: (data: ByteArray, label: String) -> Boolean,
     private val onStateChanged: (statusHr: String, ready: Boolean) -> Unit = { _, _ -> },
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
     private val spawnWorkerThread: Boolean = true,
 ) {
     enum class TxChannel(val labelHr: String) {
@@ -48,13 +49,15 @@ class VirtualIap2Tunnel(
     companion object {
         private const val AUTH_CERT_FALLBACK_DELAY_MS = 2_500L
         private const val POLL_INTERVAL_MS = 250L
+        private const val MAX_INBOUND_QUEUE = 512
     }
 
     private val engine = Iap2LinkEngine()
     private val csmReassembler = Iap2CsmCodec.CsmReassembler()
     private val random = SecureRandom()
-    private val inboundQueue = LinkedBlockingQueue<ByteArray>()
+    private val inboundQueue = LinkedBlockingQueue<ByteArray>(MAX_INBOUND_QUEUE)
     private val running = AtomicBoolean(false)
+    private val stopped = AtomicBoolean(false)
 
     @Volatile
     private var workerThread: Thread? = null
@@ -83,7 +86,12 @@ class VirtualIap2Tunnel(
     private var greetingSent = false
 
     fun start() {
+        if (stopped.get()) return
         if (!running.compareAndSet(false, true)) return
+        if (stopped.get()) {
+            running.set(false)
+            return
+        }
         if (spawnWorkerThread) {
             workerThread = Thread({ workerLoop() }, "carplay-viap2-tunnel").apply {
                 isDaemon = true
@@ -93,6 +101,7 @@ class VirtualIap2Tunnel(
     }
 
     fun stop() {
+        stopped.set(true)
         running.set(false)
         workerThread?.interrupt()
         workerThread = null
@@ -103,15 +112,19 @@ class VirtualIap2Tunnel(
      * Non-blocking enqueue called directly from `CarPlayRtspSession.eventReaderLoop`.
      */
     fun onIncomingCarBytes(data: ByteArray) {
-        if (data.isEmpty()) return
+        if (data.isEmpty() || stopped.get()) return
         if (!spawnWorkerThread) {
             processIncomingNow(data, clockMs())
             return
         }
         if (!running.get()) {
             start()
+            if (!running.get() || stopped.get()) return
         }
-        inboundQueue.offer(data.copyOf())
+        if (!inboundQueue.offer(data.copyOf())) {
+            inboundQueue.poll()
+            inboundQueue.offer(data.copyOf())
+        }
     }
 
     /**
@@ -199,19 +212,25 @@ class VirtualIap2Tunnel(
     }
 
     private fun workerLoop() {
-        while (running.get()) {
+        var lastTickMs = clockMs()
+        while (running.get() && !stopped.get()) {
             try {
                 val packet = inboundQueue.poll(POLL_INTERVAL_MS, TimeUnit.MILLISECONDS)
                 val now = clockMs()
                 if (packet != null) {
                     processIncomingNow(packet, now)
+                    if (now - lastTickMs >= POLL_INTERVAL_MS) {
+                        lastTickMs = now
+                        tickNow(now)
+                    }
                 } else {
+                    lastTickMs = now
                     tickNow(now)
                 }
             } catch (_: InterruptedException) {
                 break
             } catch (e: Exception) {
-                if (running.get()) {
+                if (running.get() && !stopped.get()) {
                     log("CARPLAY-VIAP2", "Greška u virtualnom iAP2 tunelu: ${e.message}")
                 }
             }
@@ -405,9 +424,10 @@ class VirtualIap2Tunnel(
         sendCsm(Iap2MessageIds.DEVICE_LANGUAGE_UPDATE, Iap2CsmCodec.paramString(0, "en"), awaitAck = false, nowMs = nowMs)
         sendCsm(Iap2MessageIds.DEVICE_INFORMATION_UPDATE, Iap2CsmCodec.paramString(0, "iPhone"), awaitAck = false, nowMs = nowMs)
 
-        val nowSec = nowMs / 1000L
-        val tzMin = TimeZone.getDefault().getOffset(nowMs) / 60_000
-        val dstFlag = if (TimeZone.getDefault().inDaylightTime(java.util.Date(nowMs))) 1 else 0
+        val wallNowMs = wallClockMs()
+        val nowSec = wallNowMs / 1000L
+        val tzMin = TimeZone.getDefault().getOffset(wallNowMs) / 60_000
+        val dstFlag = if (TimeZone.getDefault().inDaylightTime(java.util.Date(wallNowMs))) 1 else 0
         sendCsm(
             Iap2MessageIds.DEVICE_TIME_UPDATE,
             Iap2CsmCodec.paramU64(0, nowSec),

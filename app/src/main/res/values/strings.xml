@@ -50,6 +50,7 @@
     <string name="cd_spotify_reload">Osvježi stranicu</string>
     <string name="dialog_spotify_logout_title">Odjava Spotify Web sesije</string>
     <string name="dialog_spotify_logout_msg">Želiš li ugasiti player i obrisati spremljenu Spotify prijavu (kolačiće)?</string>
+    <string name="spotify_web_login_hint">Savjet: prijavi se sa Spotify e-mailom i lozinkom ili kodom na e-mail (Google prijava blokira ugrađene preglednike).</string>
     <string name="switch_auto_connect">Automatski spoji pri otvaranju (1 klik / Samsung Rutine)</string>
 
     <!-- Settings card -->
@@ -71,7 +72,7 @@
     <string name="label_rfcomm_mode">Bluetooth RFCOMM način</string>
     <string name="switch_outbound_client">Opcionalni odlazni BT klijent (blagi pokušaj prema BMW-u)</string>
     <string name="switch_full_hex">Prikaži puni HEX ispis u logu</string>
-    <string name="switch_keep_screen_on">Zadrži ekran uključenim (Keep screen on)</string>
+    <string name="switch_keep_screen_on">Zadrži ekran uključenim tijekom vožnje (sprječava zaključavanje)</string>
     <string name="switch_reply_audio_change_modes">Čista predaja zvuka BMW FM radiju (TEARDOWN + modesChanged)</string>
     <string name="btn_manual_wifi_test">Ručni test BMW Wi-Fi / AirPlay</string>
 

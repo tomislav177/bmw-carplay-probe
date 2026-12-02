@@ -3,14 +3,17 @@ package io.bimmergestalt.bmwcarplay.spotifyweb
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.MutableContextWrapper
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -31,18 +34,25 @@ import java.util.concurrent.atomic.AtomicReference
  * Android System WebView with official Widevine EME DRM (`RESOURCE_PROTECTED_MEDIA_ID`).
  *
  * Design goals:
- * - Zero idle battery drain: allocates NO `WebView` until explicitly opened, and destroys the
- *   `WebView` completely on [shutdown] (called when the CarPlay session stops or the user taps Ugasi).
- * - Seamless background playback while Google Maps is displayed on the BMW screen: keeps the
- *   attached/detached `WebView` media pipeline alive while active without leaking Activity contexts.
- * - Blocks `spotify:` / `intent:` redirects so the user can keep the official Spotify Android app
- *   installed (and even remote-control `Web Player (Chrome)` from the native Spotify app!).
- * - Integrates cleanly with BMW FM radio handoff and BMW steering-wheel / CarPlay Dock media keys.
+ * - Zero idle battery drain: allocates NO `WebView` until explicitly opened, hides the background
+ *   anchor (`View.GONE`) when idle, and destroys the `WebView` completely on [shutdown].
+ * - Process-crash immunity: handles `onRenderProcessGone` so Android LMK reclaiming the Chromium
+ *   renderer on a 3+ hour drive NEVER kills the active BMW CarPlay video/audio session.
+ * - Strict security boundary: HTTPS host allowlist, `MIXED_CONTENT_NEVER_ALLOW`, origin-checked
+ *   Widevine DRM grant (`https://open.spotify.com` only), and origin-checked JS state bridge.
+ * - Seamless background playback while Google Maps is displayed on the BMW screen using a compact
+ *   `1024×600` desktop anchor (4× smaller GPU surface than full-screen `1080×2340`).
  */
 class SpotifyWebPlayerHost(
     appContext: Context,
     private val logger: DiagnosticLogger,
 ) {
+    companion object {
+        // Exact desktop viewport for Spotify Web (4× fewer GPU pixels than full 1080×2340 screen)
+        private const val BG_ANCHOR_WIDTH_PX = 1024
+        private const val BG_ANCHOR_HEIGHT_PX = 600
+    }
+
     data class SpotifyWebState(
         val isActive: Boolean = false,
         val isUiVisible: Boolean = false,
@@ -62,6 +72,13 @@ class SpotifyWebPlayerHost(
 
     private val onPlaybackStartedRef = AtomicReference<(() -> Unit)?>(null)
     private val widevineLogged = AtomicBoolean(false)
+    private val wasLastMediaPlayerFlag = AtomicBoolean(false)
+
+    @Volatile
+    private var currentMainFrameUrl: String? = null
+
+    @Volatile
+    private var hasBgAnchorFlag: Boolean = false
 
     // Strictly accessed on the main thread
     private var contextWrapper: MutableContextWrapper? = null
@@ -72,10 +89,19 @@ class SpotifyWebPlayerHost(
     val isActive: Boolean get() = _state.value.isActive
     val isPlaying: Boolean get() = _state.value.isPlaying
     val isUiVisible: Boolean get() = _state.value.isUiVisible
+    val wasLastMediaPlayer: Boolean get() = wasLastMediaPlayerFlag.get()
+    val hasBackgroundAnchor: Boolean get() = hasBgAnchorFlag
 
     /** Registers a callback fired whenever Spotify Web transitions from paused/stopped -> playing. */
     fun setOnPlaybackStartedListener(listener: (() -> Unit)?) {
         onPlaybackStartedRef.set(listener)
+    }
+
+    /** Marks that an external media app (e.g. TuneIn / NewPipe) took over playback. */
+    fun markExternalMediaActive() {
+        if (!_state.value.isPlaying) {
+            wasLastMediaPlayerFlag.set(false)
+        }
     }
 
     /**
@@ -87,9 +113,12 @@ class SpotifyWebPlayerHost(
         runOnMain {
             bgAnchorContainer = container
             bgAnchorContext = activityContext
+            hasBgAnchorFlag = true
             val view = webView
             if (view != null && view.parent == null) {
                 attachToBackgroundAnchorLocked(view, container, activityContext)
+            } else if (view == null) {
+                container.visibility = View.GONE
             }
         }
     }
@@ -104,8 +133,10 @@ class SpotifyWebPlayerHost(
                     contextWrapper?.baseContext = appContext
                     runCatching { CookieManager.getInstance().flush() }
                 }
+                container.visibility = View.GONE
                 bgAnchorContainer = null
                 bgAnchorContext = null
+                hasBgAnchorFlag = false
             }
         }
     }
@@ -127,10 +158,10 @@ class SpotifyWebPlayerHost(
                 attachToBackgroundAnchorLocked(view, anchor, anchorCtx)
             } else {
                 // Fallback if MainActivity is not currently alive: give Blink desktop layout size
-                val wSpec = View.MeasureSpec.makeMeasureSpec(1024, View.MeasureSpec.EXACTLY)
-                val hSpec = View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY)
+                val wSpec = View.MeasureSpec.makeMeasureSpec(BG_ANCHOR_WIDTH_PX, View.MeasureSpec.EXACTLY)
+                val hSpec = View.MeasureSpec.makeMeasureSpec(BG_ANCHOR_HEIGHT_PX, View.MeasureSpec.EXACTLY)
                 view.measure(wSpec, hSpec)
-                view.layout(0, 0, 1024, 600)
+                view.layout(0, 0, BG_ANCHOR_WIDTH_PX, BG_ANCHOR_HEIGHT_PX)
             }
             view.onResume()
             view.resumeTimers()
@@ -154,6 +185,9 @@ class SpotifyWebPlayerHost(
             val existingParent = view.parent as? ViewGroup
             if (existingParent !== container) {
                 existingParent?.removeView(view)
+                if (existingParent === bgAnchorContainer) {
+                    bgAnchorContainer?.visibility = View.GONE
+                }
                 container.removeAllViews()
                 container.addView(
                     view,
@@ -200,16 +234,14 @@ class SpotifyWebPlayerHost(
         anchorCtx: Context,
     ) {
         contextWrapper?.baseContext = anchorCtx
+        anchor.visibility = View.VISIBLE
         val prev = view.parent as? ViewGroup
         if (prev !== anchor) {
             prev?.removeView(view)
             anchor.removeAllViews()
             anchor.addView(
                 view,
-                ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                ),
+                ViewGroup.LayoutParams(BG_ANCHOR_WIDTH_PX, BG_ANCHOR_HEIGHT_PX),
             )
         }
     }
@@ -221,8 +253,9 @@ class SpotifyWebPlayerHost(
     fun reload() {
         runOnMain {
             val view = webView ?: return@runOnMain
-            _state.update { it.copy(errorMessageHr = null) }
+            _state.update { it.copy(isPlaying = false, errorMessageHr = null) }
             if (view.url.isNullOrBlank() || view.url == "about:blank") {
+                currentMainFrameUrl = SpotifyWebPolicy.SPOTIFY_WEB_URL
                 view.loadUrl(SpotifyWebPolicy.SPOTIFY_WEB_URL)
             } else {
                 view.reload()
@@ -233,7 +266,8 @@ class SpotifyWebPlayerHost(
     fun openHome() {
         runOnMain {
             val view = webView ?: return@runOnMain
-            _state.update { it.copy(errorMessageHr = null) }
+            currentMainFrameUrl = SpotifyWebPolicy.SPOTIFY_WEB_URL
+            _state.update { it.copy(isPlaying = false, errorMessageHr = null) }
             view.loadUrl(SpotifyWebPolicy.SPOTIFY_WEB_URL)
         }
     }
@@ -254,19 +288,23 @@ class SpotifyWebPlayerHost(
         }
     }
 
-    /** Pauses Spotify Web playback cleanly (e.g., on BMW FM radio handoff) from any thread. */
+    /** Pauses Spotify Web playback cleanly (e.g., on BMW FM radio handoff or car disconnect) from any thread. */
     fun pausePlayback(reason: String) {
         if (!_state.value.isActive) return
         runOnMain {
             val view = webView ?: return@runOnMain
             logger.log("SPOTIFY-WEB", "Pauziram Spotify Web Player ($reason)")
             view.evaluateJavascript(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.PAUSE), null)
+            _state.update { it.copy(isPlaying = false) }
         }
     }
 
     /** Executes a BMW steering-wheel or CarPlay Dock media command inside the active WebView. */
     fun sendMediaCommand(command: SpotifyWebPolicy.MediaCommand, sourceLabelHr: String): Boolean {
         if (!_state.value.isActive) return false
+        if (command == SpotifyWebPolicy.MediaCommand.PLAY || command == SpotifyWebPolicy.MediaCommand.PLAY_PAUSE) {
+            wasLastMediaPlayerFlag.set(true)
+        }
         runOnMain {
             val view = webView ?: return@runOnMain
             logger.log("SPOTIFY-WEB", "✓ $sourceLabelHr → Spotify Web (${command.labelHr})")
@@ -281,24 +319,33 @@ class SpotifyWebPlayerHost(
      */
     fun shutdown(reason: String) {
         runOnMain {
-            val view = webView
-            webView = null
-            contextWrapper = null
-            widevineLogged.set(false)
+            destroyWebViewOnMain(reason = reason, logShutdown = true)
+        }
+    }
 
-            if (view != null) {
-                view.allowBackgroundPlayback = false
-                runCatching { CookieManager.getInstance().flush() }
-                runCatching { (view.parent as? ViewGroup)?.removeView(view) }
-                runCatching { view.stopLoading() }
-                runCatching { view.removeJavascriptInterface(SpotifyWebPolicy.JS_BRIDGE_NAME) }
-                runCatching { view.loadUrl("about:blank") }
-                runCatching { view.onPause() }
-                runCatching { view.destroy() }
+    private fun destroyWebViewOnMain(reason: String, logShutdown: Boolean) {
+        val view = webView
+        webView = null
+        contextWrapper = null
+        currentMainFrameUrl = null
+        widevineLogged.set(false)
+        wasLastMediaPlayerFlag.set(false)
+
+        if (view != null) {
+            view.allowBackgroundPlayback = false
+            runCatching { CookieManager.getInstance().flush() }
+            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+            runCatching { view.stopLoading() }
+            runCatching { view.removeJavascriptInterface(SpotifyWebPolicy.JS_BRIDGE_NAME) }
+            runCatching { view.loadUrl("about:blank") }
+            runCatching { view.onPause() }
+            runCatching { view.destroy() }
+            if (logShutdown) {
                 logger.log("SPOTIFY-WEB", "Spotify Web Player ugašen ($reason) — WebView uništen (0% u mirovanju)")
             }
-            _state.value = SpotifyWebState()
         }
+        bgAnchorContainer?.visibility = View.GONE
+        _state.value = SpotifyWebState()
     }
 
     /** Signs out of Spotify Web by destroying the WebView and clearing saved cookies & web storage. */
@@ -351,33 +398,62 @@ class SpotifyWebPlayerHost(
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
-                setSupportMultipleWindows(false)
+                setSupportMultipleWindows(true)
                 javaScriptCanOpenWindowsAutomatically = false
+                allowFileAccess = false
+                allowContentAccess = false
                 cacheMode = WebSettings.LOAD_DEFAULT
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
 
             addJavascriptInterface(JsStateBridge(), SpotifyWebPolicy.JS_BRIDGE_NAME)
 
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest) {
-                    val grantable = SpotifyWebPolicy.filterGrantableWebPermissions(request.resources)
+                    val originStr = request.origin?.toString()
+                    val grantable = SpotifyWebPolicy.filterGrantableWebPermissions(request.resources, originStr)
                     if (grantable.isNotEmpty()) {
                         request.grant(grantable)
                         if (widevineLogged.compareAndSet(false, true)) {
                             logger.log(
                                 "SPOTIFY-WEB",
-                                "✓ Odobren službeni Widevine EME DRM (${grantable.joinToString()}) za ${request.origin}",
+                                "✓ Odobren službeni Widevine EME DRM (${grantable.joinToString()}) za $originStr",
                             )
                         }
                         _state.update { it.copy(widevineGranted = true) }
                     } else {
                         logger.log(
                             "SPOTIFY-WEB",
-                            "Odbijen web zahtjev za dozvole: ${request.resources?.joinToString().orEmpty()}",
+                            "Odbijen web zahtjev za dozvole (${request.resources?.joinToString().orEmpty()}) za origin=$originStr",
                         )
                         request.deny()
                     }
+                }
+
+                override fun onCreateWindow(
+                    mainView: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?,
+                ): Boolean {
+                    // Safely capture allowlisted HTTPS OAuth popups (e.g. Apple/Facebook SSO)
+                    // and redirect them into our main WebView instead of silently dropping them.
+                    if (!isUserGesture || mainView == null || resultMsg == null) return false
+                    val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                    val tempPopup = WebView(wrapper)
+                    tempPopup.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                            val targetUrl = req?.url?.toString()
+                            if (!SpotifyWebPolicy.shouldBlockExternalNavigation(targetUrl) && targetUrl != null) {
+                                mainView.loadUrl(targetUrl)
+                            }
+                            runCatching { tempPopup.destroy() }
+                            return true
+                        }
+                    }
+                    transport.webView = tempPopup
+                    resultMsg.sendToTarget()
+                    return true
                 }
 
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -400,14 +476,23 @@ class SpotifyWebPlayerHost(
                     if (blocked) {
                         logger.log(
                             "SPOTIFY-WEB",
-                            "Blokirano preusmjeravanje u vanjsku aplikaciju: ${url?.take(80)}",
+                            "Blokirano preusmjeravanje izvan Spotify/auth domena: ${url?.take(80)}",
                         )
                     }
                     return blocked
                 }
 
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    currentMainFrameUrl = url
+                    if (!SpotifyWebPolicy.isSpotifyWebOrigin(url)) {
+                        _state.update { it.copy(isPlaying = false, currentUrl = url) }
+                    }
+                }
+
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
                     super.onPageCommitVisible(view, url)
+                    currentMainFrameUrl = url
                     if (SpotifyWebPolicy.isSpotifyWebOrigin(url)) {
                         view?.evaluateJavascript(SpotifyWebPolicy.JS_FORCE_DESKTOP_VIEWPORT, null)
                         view?.evaluateJavascript(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER, null)
@@ -416,15 +501,18 @@ class SpotifyWebPlayerHost(
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    currentMainFrameUrl = url
                     runCatching { CookieManager.getInstance().flush() }
+                    val isSpotify = SpotifyWebPolicy.isSpotifyWebOrigin(url)
                     _state.update {
                         it.copy(
                             isLoading = false,
                             progressPercent = 100,
                             currentUrl = url,
+                            isPlaying = if (isSpotify) it.isPlaying else false,
                         )
                     }
-                    if (SpotifyWebPolicy.isSpotifyWebOrigin(url)) {
+                    if (isSpotify) {
                         view?.evaluateJavascript(SpotifyWebPolicy.JS_FORCE_DESKTOP_VIEWPORT, null)
                         view?.evaluateJavascript(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER, null)
                     }
@@ -447,10 +535,31 @@ class SpotifyWebPlayerHost(
                         }
                     }
                 }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?,
+                ): Boolean {
+                    // CRITICAL: Returning true prevents Android from killing the entire CarPlay
+                    // host process if LMK or Chromium terminates the background WebView renderer!
+                    val didCrash = detail?.didCrash() == true
+                    logger.log(
+                        "SPOTIFY-WEB",
+                        "⚠ Chromium WebView renderer zaustavljen (didCrash=$didCrash) — izoliram pad da BMW CarPlay sesija ostane aktivna!",
+                    )
+                    destroyWebViewOnMain(reason = "WebView renderer gone", logShutdown = false)
+                    _state.update {
+                        it.copy(
+                            errorMessageHr = "Spotify Web renderer se zatvorio zbog memorije — otvori ga ponovno iz Docka",
+                        )
+                    }
+                    return true
+                }
             }
         }
 
         webView = view
+        currentMainFrameUrl = SpotifyWebPolicy.SPOTIFY_WEB_URL
         _state.update {
             it.copy(
                 isActive = true,
@@ -468,11 +577,11 @@ class SpotifyWebPlayerHost(
     }
 
     private inner class JsStateBridge {
-        @Volatile
-        private var lastLoggedWebVolPct: Int = -1
-
         @JavascriptInterface
-        fun onState(playing: Boolean, title: String?, artist: String?, docTitle: String?, rawVolPct: Int) {
+        fun onState(playing: Boolean, title: String?, artist: String?, docTitle: String?, clampedVolPct: Int) {
+            // Reject any bridge calls unless main frame is strictly on https://open.spotify.com
+            if (!SpotifyWebPolicy.isSpotifyWebOrigin(currentMainFrameUrl)) return
+
             val cleanedTrack = SpotifyWebPolicy.cleanTrackLabel(title, artist, docTitle)
             var startedTransition = false
             var prevPlaying = false
@@ -488,10 +597,12 @@ class SpotifyWebPlayerHost(
                     trackTitle = cleanedTrack ?: curr.trackTitle,
                 )
             }
-            val volNote = if (rawVolPct in 1..98) " (webVol=$rawVolPct% → 100%)" else ""
-            val volChanged = playing && rawVolPct in 1..98 && rawVolPct != lastLoggedWebVolPct
-            if (prevPlaying != playing || (playing && cleanedTrack != null && cleanedTrack != prevTrack) || volChanged) {
-                if (rawVolPct >= 0) lastLoggedWebVolPct = rawVolPct
+            if (playing) {
+                wasLastMediaPlayerFlag.set(true)
+            }
+            val volClampedNow = clampedVolPct in 1..98
+            val volNote = if (volClampedNow) " (webVol=$clampedVolPct% → 100%)" else ""
+            if (prevPlaying != playing || (playing && cleanedTrack != null && cleanedTrack != prevTrack) || volClampedNow) {
                 val trackPart = cleanedTrack?.let { " — $it" }.orEmpty()
                 logger.log(
                     "SPOTIFY-WEB",

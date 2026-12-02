@@ -66,43 +66,80 @@ object SpotifyWebPolicy {
         PREV("Prethodna"),
     }
 
+    private val ALLOWED_WEB_HOST_SUFFIXES = listOf(
+        "spotify.com",
+        "scdn.co",
+        "spotifycdn.com",
+        "google.com",
+        "gstatic.com",
+        "googleusercontent.com",
+        "apple.com",
+        "facebook.com",
+        "fbcdn.net",
+        "recaptcha.net",
+        "hcaptcha.com",
+        "arkoselabs.com",
+        "funcaptcha.com",
+        "cloudflare.com",
+        "okta.com",
+    )
+
+    /** Returns true if [host] is an allowlisted Spotify / official auth / CDN hostname. */
+    fun isAllowedWebHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (h.isEmpty()) return false
+        return ALLOWED_WEB_HOST_SUFFIXES.any { suffix -> h == suffix || h.endsWith(".$suffix") }
+    }
+
     /**
-     * Decides whether WebView navigation must be blocked to prevent Android App Links or custom
-     * URI schemes from launching the external native Spotify app, Play Store, or Chrome.
+     * Decides whether WebView navigation must be blocked to prevent Android App Links, cleartext
+     * HTTP, `data:`/`file:`/`javascript:`, or arbitrary external hosts from hijacking the player.
      *
-     * Returns `false` to allow loading inside our WebView (`http`, `https`, `about:blank`, `blob`, `data`),
-     * and `true` to block external app handoffs (`spotify:`, `intent:`, `market:`, `samsungapps:`, etc.).
+     * Returns `false` to allow loading inside our WebView (only `about:blank`, `blob:https://...`
+     * on allowlisted hosts, and `https://` on official Spotify / login / CDN hosts),
+     * and `true` to block everything else (`spotify:`, `intent:`, `http:`, `data:`, external links).
      */
     fun shouldBlockExternalNavigation(url: String?): Boolean {
         val trimmed = url?.trim().orEmpty()
         if (trimmed.isEmpty()) return true
         val lower = trimmed.lowercase(Locale.ROOT)
         if (lower == "about:blank") return false
-        val colonIdx = lower.indexOf(':')
-        if (colonIdx <= 0) return true
-        val scheme = lower.substring(0, colonIdx)
-        return when (scheme) {
-            "http", "https", "blob", "data" -> false
-            else -> true
+        if (lower.startsWith("blob:")) {
+            val inner = trimmed.substring(5)
+            return shouldBlockExternalNavigation(inner)
         }
+        return runCatching {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme != "https") return@runCatching true
+            !isAllowedWebHost(uri.host)
+        }.getOrDefault(true)
     }
 
-    /** Returns true if the URL belongs to Spotify's official web player origin (`open.spotify.com`). */
+    /** Returns true ONLY if the URL uses HTTPS on Spotify's official web player origin (`https://open.spotify.com`). */
     fun isSpotifyWebOrigin(url: String?): Boolean {
         val trimmed = url?.trim().orEmpty()
         if (trimmed.isEmpty()) return false
         return runCatching {
-            val host = URI(trimmed).host?.lowercase(Locale.ROOT).orEmpty()
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme != "https") return@runCatching false
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
             host == "open.spotify.com" || host.endsWith(".open.spotify.com")
         }.getOrDefault(false)
     }
 
     /**
      * Strictly grants ONLY `RESOURCE_PROTECTED_MEDIA_ID` (official Widevine EME DRM for licensed
-     * Spotify playback). Camera, microphone, MIDI, and all other web permissions are never granted.
+     * Spotify playback) AND ONLY when requested by `https://open.spotify.com`.
+     * Camera, microphone, MIDI, and all other web permissions or third-party origins are denied.
      */
-    fun filterGrantableWebPermissions(requestedResources: Array<String>?): Array<String> {
+    fun filterGrantableWebPermissions(
+        requestedResources: Array<String>?,
+        originUrl: String?,
+    ): Array<String> {
         if (requestedResources.isNullOrEmpty()) return emptyArray()
+        if (!isSpotifyWebOrigin(originUrl)) return emptyArray()
         return requestedResources.filter { it == RESOURCE_PROTECTED_MEDIA_ID }.toTypedArray()
     }
 
@@ -112,20 +149,21 @@ object SpotifyWebPolicy {
      *
      * - If Spotify Web is actively playing -> always control Spotify Web (even while Maps is visible).
      * - If Spotify Web UI is currently on screen -> control Spotify Web.
-     * - If Spotify Web is loaded in background and no other external media app (e.g. TuneIn) is playing ->
-     *   control Spotify Web so pressing Play resumes the paused playlist.
-     * - If Spotify Web is paused in background while TuneIn/NewPipe is playing -> let TuneIn handle it!
+     * - If Spotify Web is paused in background while nothing else is playing -> control Spotify Web
+     *   ONLY if Spotify Web was the most recently active media player (so an idle auto-started
+     *   Spotify WebView never hijacks Play/Pause away from a paused TuneIn / NewPipe session!).
      */
     fun shouldRouteMediaCommandToWebPlayer(
         webActive: Boolean,
         webPlaying: Boolean,
         webUiVisible: Boolean,
         externalMusicActive: Boolean,
+        webWasLastActivePlayer: Boolean = true,
     ): Boolean {
         if (!webActive) return false
         if (webPlaying) return true
         if (webUiVisible) return true
-        return !externalMusicActive
+        return !externalMusicActive && webWasLastActivePlayer
     }
 
     /**
@@ -183,22 +221,22 @@ object SpotifyWebPolicy {
     """
 
     /**
-     * Idempotent script injected on `https://open.spotify.com` pages (on `onPageCommitVisible` and
-     * `onPageFinished`) to detect playback state and track metadata reliably in Android WebView:
+     * Idempotent script injected strictly on `https://open.spotify.com` pages to detect LOCAL
+     * WebView playback state and track metadata cleanly:
      * 1. Hooks `HTMLMediaElement.prototype.play` so detached `new Audio()` Widevine EME elements
-     *    (which Spotify Web Player does NOT attach to `document.body`) are tracked directly.
-     * 2. Checks W3C `navigator.mediaSession.playbackState` + DOM `<audio>/<video>` elements.
-     * 3. Checks Spotify's `[data-testid="control-button-playpause"]` aria-label and ticking
-     *    `[data-testid="playback-position"]` timer as language-independent fallbacks.
-     * Posts updates to `window.BmwSpotifyBridge.onState(isPlaying, title, artist, docTitle)`
-     * ONLY when values actually change.
+     *    are tracked directly.
+     * 2. Clamps Spotify Connect's synced volume (`0.15..0.98`, e.g. `88%`) to `1.0` so BMW receives
+     *    full digital headroom while preserving smooth low-level crossfade ramps (`<= 0.15`) and
+     *    reporting each real clamp event once (non-sticky).
+     * 3. Guards DOM/MediaSession fallback against remote Spotify Connect playback banners and
+     *    initial pre-Widevine page load glitches so FM radio and TuneIn are never falsely hijacked.
      */
     const val JS_INSTALL_STATE_OBSERVER: String = """
         (function() {
           if (window.__bmwSpotifyObserverInstalled) { return; }
           window.__bmwSpotifyObserverInstalled = true;
           window.__bmwTrackedMedia = window.__bmwTrackedMedia || [];
-          window.__bmwRawWebVolPct = -1;
+          window.__bmwPendingVolClampPct = -1;
           var lastSig = '';
           var lastPosText = '';
           var lastPosAdvanceMs = 0;
@@ -215,12 +253,12 @@ object SpotifyWebPolicy {
                 set: function(v) {
                   var num = Number(v);
                   if (isFinite(num)) {
-                    if (num > 0.01) {
-                      window.__bmwRawWebVolPct = Math.round(Math.min(1, num) * 100);
+                    if (num >= 0.15 && num < 0.99) {
+                      window.__bmwPendingVolClampPct = Math.round(Math.min(1, num) * 100);
                       nativeVolDesc.set.call(this, 1.0);
                       return;
                     }
-                    nativeVolDesc.set.call(this, Math.max(0, num));
+                    nativeVolDesc.set.call(this, Math.max(0, Math.min(1, num)));
                     return;
                   }
                   nativeVolDesc.set.call(this, v);
@@ -233,8 +271,8 @@ object SpotifyWebPolicy {
             try {
               if (!el) return;
               var cur = nativeVolDesc && nativeVolDesc.get ? nativeVolDesc.get.call(el) : el.volume;
-              if (isFinite(cur) && cur > 0.01 && cur < 0.99) {
-                window.__bmwRawWebVolPct = Math.round(cur * 100);
+              if (isFinite(cur) && cur >= 0.15 && cur < 0.99) {
+                window.__bmwPendingVolClampPct = Math.round(cur * 100);
                 if (nativeVolDesc && nativeVolDesc.set) {
                   nativeVolDesc.set.call(el, 1.0);
                 } else {
@@ -244,28 +282,12 @@ object SpotifyWebPolicy {
             } catch (e) {}
           }
 
-          function readRawVolumePct() {
+          function isRemoteConnectActive() {
             try {
-              if (window.__bmwRawWebVolPct >= 0) return window.__bmwRawWebVolPct;
-              var bar = document.querySelector('[data-testid="volume-bar"] input[type="range"]');
-              if (bar && bar.value !== '') {
-                var val = Number(bar.value);
-                var max = Number(bar.max || 1);
-                if (isFinite(val) && isFinite(max) && max > 0) {
-                  return Math.round(Math.max(0, Math.min(1, val / max)) * 100);
-                }
-              }
+              var bar = document.querySelector('[data-testid="connect-bar"], [data-testid="device-picker-bar"]');
+              if (bar && bar.offsetParent !== null) return true;
             } catch (e) {}
-            return -1;
-          }
-
-          function isPauseButtonActive() {
-            try {
-              var btn = document.querySelector('[data-testid="control-button-playpause"]');
-              if (!btn) return false;
-              var lbl = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '')).toLowerCase();
-              return lbl.indexOf('pau') !== -1 || lbl.indexOf('wstrzym') !== -1;
-            } catch (e) { return false; }
+            return false;
           }
 
           function isPositionAdvancing() {
@@ -285,9 +307,6 @@ object SpotifyWebPolicy {
 
           function detectPlaying() {
             try {
-              if (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing') {
-                return true;
-              }
               var tracked = window.__bmwTrackedMedia || [];
               for (var i = 0; i < tracked.length; i++) {
                 if (tracked[i]) enforceFullVolume(tracked[i]);
@@ -302,8 +321,16 @@ object SpotifyWebPolicy {
                   return true;
                 }
               }
-              if (isPauseButtonActive()) return true;
-              if (isPositionAdvancing()) return true;
+              if (isRemoteConnectActive()) {
+                return false;
+              }
+              var hasAnyMedia = tracked.length > 0 || els.length > 0;
+              if (hasAnyMedia && navigator.mediaSession && navigator.mediaSession.playbackState === 'playing') {
+                return true;
+              }
+              if (isPositionAdvancing()) {
+                return true;
+              }
             } catch (e) {}
             return false;
           }
@@ -333,11 +360,12 @@ object SpotifyWebPolicy {
                 artist = domInfo.artist;
               }
               var docTitle = document.title ? String(document.title) : '';
-              var rawVolPct = readRawVolumePct();
-              var sig = (playing ? '1' : '0') + '|' + title + '|' + artist + '|' + docTitle + '|' + rawVolPct;
-              if (sig !== lastSig) {
+              var clampedVolPct = window.__bmwPendingVolClampPct;
+              window.__bmwPendingVolClampPct = -1;
+              var sig = (playing ? '1' : '0') + '|' + title + '|' + artist + '|' + docTitle;
+              if (sig !== lastSig || clampedVolPct > 0) {
                 lastSig = sig;
-                window.$JS_BRIDGE_NAME.onState(playing, title, artist, docTitle, rawVolPct);
+                window.$JS_BRIDGE_NAME.onState(playing, title, artist, docTitle, clampedVolPct);
               }
             } catch (e) {}
           }
@@ -366,7 +394,7 @@ object SpotifyWebPolicy {
             }
           } catch (e) {}
 
-          setInterval(reportState, 750);
+          setInterval(reportState, 900);
           document.addEventListener('play', reportState, true);
           document.addEventListener('pause', reportState, true);
           document.addEventListener('ended', reportState, true);

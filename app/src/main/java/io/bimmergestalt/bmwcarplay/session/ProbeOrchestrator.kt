@@ -67,9 +67,9 @@ class ProbeOrchestrator(
 
     private val sessionGen = AtomicLong(0)
     private val activityInForeground = AtomicBoolean(false)
-    private val airPlayProbeRunning = AtomicBoolean(false)
+    private val activeProbeGen = AtomicLong(0L)
     private val airPlayInfoSucceeded = AtomicBoolean(false)
-    private val videoSessionRunning = AtomicBoolean(false)
+    private val activeVideoSessionGen = AtomicLong(0L)
     private val videoActiveNow = AtomicBoolean(false)
     private val earlyConnectAutoRetryUsed = AtomicBoolean(false)
     private val sessionFailedMfiLengths: MutableSet<Int> = Collections.synchronizedSet(HashSet())
@@ -184,7 +184,9 @@ class ProbeOrchestrator(
     fun startFullProbe(): Boolean {
         stopInternal(logStop = false, releaseProjection = false)
         val gen = sessionGen.incrementAndGet()
-        airPlayProbeRunning.set(false)
+        activeProbeGen.set(0L)
+        activeVideoSessionGen.set(0L)
+        videoActiveNow.set(false)
         airPlayInfoSucceeded.set(false)
         earlyConnectAutoRetryUsed.set(false)
         sessionFailedMfiLengths.clear()
@@ -212,7 +214,7 @@ class ProbeOrchestrator(
                 "Rezanje=${mirrorCfg.cropTopPx}/${mirrorCfg.cropBottomPx}px | MediaProjection=${screenCaptureManager.hasActiveProjection()} | " +
                 "Zvuk=${prefs.carPlayAudioEnabled} (utišajMob=${prefs.mutePhoneSpeakerDuringAudio}, fmTeardown=${prefs.replyToAudioChangeModes}, " +
                 "autoSpotifyWeb=${prefs.autoStartSpotifyWebOnConnect}) | " +
-                "Auto-spajanje=${prefs.autoConnectOnOpen} | RFCOMM=${rfcommMode.labelHr} | MFi=${mfiMode.labelHr}",
+                "EkranUključen=${prefs.keepScreenOn} | Auto-spajanje=${prefs.autoConnectOnOpen} | RFCOMM=${rfcommMode.labelHr} | MFi=${mfiMode.labelHr}",
         )
 
         _state.value = ProbeSessionState(
@@ -257,7 +259,9 @@ class ProbeOrchestrator(
     ) {
         stopInternal(logStop = false, releaseProjection = false)
         val gen = sessionGen.incrementAndGet()
-        airPlayProbeRunning.set(false)
+        activeProbeGen.set(0L)
+        activeVideoSessionGen.set(0L)
+        videoActiveNow.set(false)
         airPlayInfoSucceeded.set(false)
         earlyConnectAutoRetryUsed.set(false)
         lastCarPlayStartSession = null
@@ -352,7 +356,7 @@ class ProbeOrchestrator(
         ProbeForegroundService.cancelWifiReadyAlert(context)
         pendingForegroundWifi.set(null)
         carPlayRtspSession.stop()
-        videoSessionRunning.set(false)
+        activeVideoSessionGen.set(0L)
         videoActiveNow.set(false)
         if (releaseProjection) {
             spotifyWebHost.shutdown("kraj CarPlay sesije")
@@ -367,7 +371,7 @@ class ProbeOrchestrator(
         btEventMonitor.stop()
         btProfileGuard.close()
         activeCarNetInfo.set(null)
-        airPlayProbeRunning.set(false)
+        activeProbeGen.set(0L)
         airPlayInfoSucceeded.set(false)
 
         if (logStop) {
@@ -393,6 +397,7 @@ class ProbeOrchestrator(
     }
 
     private fun handleBtError(messageHr: String) {
+        if (!_state.value.isRunning) return
         _state.update {
             it.updateStep(STEP_BT_RFCOMM, StepStatus.ERROR, messageHr)
                 .copy(statusHeadlineHr = "BT greška: $messageHr")
@@ -441,6 +446,10 @@ class ProbeOrchestrator(
     }
 
     private fun handleBtPeerConnected(peer: RfcommTransport.ConnectedPeer) {
+        if (!_state.value.isRunning) {
+            runCatching { peer.stream.close() }
+            return
+        }
         val gen = sessionGen.get()
         // Never call HFP/A2DP disconnect mid-RFCOMM handshake (v0.1.4 log 12:55:18 showed it
         // tore down BMW's first RFCOMM/ACL socket 200ms later during CarPlay verification).
@@ -703,7 +712,7 @@ class ProbeOrchestrator(
     }
 
     private fun handleWifiConnected(gen: Long, carNetInfo: CarWifiConnector.CarNetworkInfo) {
-        if (sessionGen.get() != gen) return
+        if (sessionGen.get() != gen || !_state.value.isRunning) return
         pendingForegroundWifi.set(null)
         ProbeForegroundService.cancelWifiReadyAlert(context)
         activeCarNetInfo.set(carNetInfo)
@@ -735,7 +744,7 @@ class ProbeOrchestrator(
     }
 
     private fun handleWifiLinkUpdated(gen: Long, updatedInfo: CarWifiConnector.CarNetworkInfo) {
-        if (sessionGen.get() != gen) return
+        if (sessionGen.get() != gen || !_state.value.isRunning) return
         activeCarNetInfo.set(updatedInfo)
         _state.update { curr ->
             if (curr.steps[STEP_WIFI_CONNECTED].status == StepStatus.SUCCESS) {
@@ -750,12 +759,28 @@ class ProbeOrchestrator(
     private fun handleWifiLost(gen: Long, reasonHr: String) {
         if (sessionGen.get() != gen) return
         activeCarNetInfo.set(null)
+        // Cleanly tear down active Wi-Fi-bound sockets & pause Spotify so UI/audio never freeze as zombies
+        spotifyWebHost.pausePlayback("izgubljen BMW Wi-Fi")
+        carPlayRtspSession.stop()
+        activeVideoSessionGen.compareAndSet(gen, 0L)
+        videoActiveNow.set(false)
+        infoClient.stop()
+        mdnsBrowser.stop()
+        ctrlServer.stop()
+        activeProbeGen.compareAndSet(gen, 0L)
+        airPlayInfoSucceeded.set(false)
+
         _state.update { curr ->
-            if (curr.steps[STEP_AIRPLAY_INFO].status != StepStatus.SUCCESS) {
-                curr.updateStep(STEP_WIFI_CONNECTED, StepStatus.ERROR, reasonHr)
-            } else {
-                curr
+            var updated = curr.copy(
+                statusHeadlineHr = "$reasonHr — čeka ponovno spajanje",
+                audioWarningHr = null,
+            ).updateStep(STEP_WIFI_CONNECTED, StepStatus.ERROR, reasonHr)
+            if (curr.steps[STEP_CARPLAY_VIDEO].status == StepStatus.SUCCESS ||
+                curr.steps[STEP_CARPLAY_VIDEO].status == StepStatus.IN_PROGRESS
+            ) {
+                updated = updated.updateStep(STEP_CARPLAY_VIDEO, StepStatus.ERROR, reasonHr)
             }
+            updated
         }
     }
 
@@ -765,8 +790,9 @@ class ProbeOrchestrator(
     }
 
     private fun ensureAirPlayProbeRunning(gen: Long) {
+        if (sessionGen.get() != gen || !_state.value.isRunning) return
         if (airPlayInfoSucceeded.get()) return
-        if (!airPlayProbeRunning.compareAndSet(false, true)) {
+        if (!activeProbeGen.compareAndSet(0L, gen)) {
             infoClient.triggerImmediateRetry()
             return
         }
@@ -778,7 +804,7 @@ class ProbeOrchestrator(
                 infoClient.probeWithRetries(
                     carNetInfoProvider = { activeCarNetInfo.get() },
                     onSuccess = { infoResult ->
-                        if (sessionGen.get() != gen) return@probeWithRetries
+                        if (sessionGen.get() != gen || !_state.value.isRunning) return@probeWithRetries
                         airPlayInfoSucceeded.set(true)
                         val verdict = extractVerdictFromInfoOrMdns(infoResult)
                         _state.update {
@@ -806,7 +832,7 @@ class ProbeOrchestrator(
                     },
                 )
             } finally {
-                airPlayProbeRunning.set(false)
+                activeProbeGen.compareAndSet(gen, 0L)
             }
         }, "airplay-info-gen$gen").apply {
             isDaemon = true
@@ -815,10 +841,11 @@ class ProbeOrchestrator(
     }
 
     private fun startPhase2VideoSession(gen: Long, infoResult: AirPlayInfoClient.InfoResult) {
-        if (!videoSessionRunning.compareAndSet(false, true)) return
+        if (sessionGen.get() != gen || !_state.value.isRunning) return
+        if (!activeVideoSessionGen.compareAndSet(0L, gen)) return
         val carNet = activeCarNetInfo.get()
         if (carNet == null) {
-            videoSessionRunning.set(false)
+            activeVideoSessionGen.compareAndSet(gen, 0L)
             return
         }
 
@@ -831,9 +858,10 @@ class ProbeOrchestrator(
         val mutePhoneSpeaker = prefs.mutePhoneSpeakerDuringAudio
 
         Thread({
+            val videoStartedFlag = AtomicBoolean(false)
             try {
-                var activeDisplayLabel = ""
-                var activeAudioLabel: String? = null
+                val activeDisplayLabelRef = AtomicReference("")
+                val activeAudioLabelRef = AtomicReference<String?>(null)
                 val modePrefix = if (videoSourceMode == ProbePrefs.VideoSourceMode.SCREEN_MIRROR) {
                     "Zrcaljenje + Dock"
                 } else {
@@ -864,7 +892,7 @@ class ProbeOrchestrator(
                     },
                     onAudioStatusChanged = { audioHr ->
                         if (sessionGen.get() != gen) return@runSession
-                        activeAudioLabel = audioHr
+                        activeAudioLabelRef.set(audioHr)
                     },
                     onAudioWarningChanged = { warningHr ->
                         if (sessionGen.get() != gen) return@runSession
@@ -872,6 +900,7 @@ class ProbeOrchestrator(
                     },
                     onVideoStarted = { display ->
                         if (sessionGen.get() != gen) return@runSession
+                        videoStartedFlag.set(true)
                         earlyConnectAutoRetryUsed.set(false)
                         videoActiveNow.set(true)
                         if (SpotifyWebPolicy.shouldAutoStartOnBmwConnect(
@@ -882,35 +911,39 @@ class ProbeOrchestrator(
                         ) {
                             spotifyWebHost.startInBackground("BMW CarPlay spojen")
                         }
-                        activeDisplayLabel = "${display.width}×${display.height} @ ${display.maxFps}fps ($modePrefix)"
-                        val audioSuffix = activeAudioLabel?.let { " · Zvuk: $it" } ?: ""
+                        val displayLabel = "${display.width}×${display.height} @ ${display.maxFps}fps ($modePrefix)"
+                        activeDisplayLabelRef.set(displayLabel)
+                        val audioSuffix = activeAudioLabelRef.get()?.let { " · Zvuk: $it" } ?: ""
                         _state.update {
                             it.copy(
-                                statusHeadlineHr = "✓ AKTIVNO U BMW-u! $activeDisplayLabel$audioSuffix",
+                                statusHeadlineHr = "✓ AKTIVNO U BMW-u! $displayLabel$audioSuffix",
                             ).updateStep(
                                 STEP_CARPLAY_VIDEO,
                                 StepStatus.SUCCESS,
-                                "AKTIVAN · $activeDisplayLabel$audioSuffix",
+                                "AKTIVAN · $displayLabel$audioSuffix",
                             )
                         }
                     },
                     onStatsUpdate = { framesSent, fps ->
                         if (sessionGen.get() != gen) return@runSession
-                        if (activeDisplayLabel.isNotEmpty()) {
-                            val audioSuffix = activeAudioLabel?.let { " · Zvuk: $it" } ?: ""
+                        val displayLabel = activeDisplayLabelRef.get()
+                        if (displayLabel.isNotEmpty()) {
+                            val audioSuffix = activeAudioLabelRef.get()?.let { " · Zvuk: $it" } ?: ""
                             _state.update {
                                 it.updateStep(
                                     STEP_CARPLAY_VIDEO,
                                     StepStatus.SUCCESS,
-                                    "$activeDisplayLabel$audioSuffix · ${fps} fps · $framesSent sličica",
+                                    "$displayLabel$audioSuffix · ${fps} fps · $framesSent sličica",
                                 )
                             }
                         }
                     },
                     onFailure = { reasonHr ->
                         if (sessionGen.get() != gen) return@runSession
-                        airPlayInfoSucceeded.set(false)
+                        spotifyWebHost.pausePlayback("greška CarPlay sesije")
                         videoActiveNow.set(false)
+                        activeVideoSessionGen.compareAndSet(gen, 0L)
+                        airPlayInfoSucceeded.set(false)
                         val isEarlyEof = reasonHr.contains("EOF", ignoreCase = true) ||
                             reasonHr.contains("reset", ignoreCase = true)
                         if (isEarlyEof &&
@@ -938,7 +971,7 @@ class ProbeOrchestrator(
                                         _state.value.isRunning &&
                                         activeCarNetInfo.get() != null &&
                                         !airPlayInfoSucceeded.get() &&
-                                        !videoSessionRunning.get()
+                                        activeVideoSessionGen.get() == 0L
                                     ) {
                                         ensureAirPlayProbeRunning(gen)
                                     }
@@ -960,8 +993,10 @@ class ProbeOrchestrator(
                     },
                     onEnded = { reasonHr ->
                         if (sessionGen.get() != gen) return@runSession
-                        airPlayInfoSucceeded.set(false)
+                        spotifyWebHost.pausePlayback("kraj CarPlay sesije")
                         videoActiveNow.set(false)
+                        activeVideoSessionGen.compareAndSet(gen, 0L)
+                        airPlayInfoSucceeded.set(false)
                         logger.log("AIRPLAY-INFO", "Resetiram airPlayInfoSucceeded=false nakon prekida sesije — spreman za automatsko ponovno spajanje BMW-a")
                         _state.update {
                             it.copy(
@@ -972,8 +1007,12 @@ class ProbeOrchestrator(
                     },
                 )
             } finally {
-                videoSessionRunning.set(false)
-                videoActiveNow.set(false)
+                // Only clear active flags if runSession returned early BEFORE video started;
+                // once video is running, background threads own the lifecycle until onEnded / stop().
+                if (!videoStartedFlag.get()) {
+                    activeVideoSessionGen.compareAndSet(gen, 0L)
+                    videoActiveNow.set(false)
+                }
             }
         }, "carplay-video-session-gen$gen").apply {
             isDaemon = true
@@ -994,19 +1033,23 @@ class ProbeOrchestrator(
     }
 
     private fun handleCarCtrlInvite(peerIp: String) {
+        if (!_state.value.isRunning) return
+        val gen = sessionGen.get()
         logger.log(
             "AIRPLAY-INFO",
             "BMW poslao /ctrl-int/1/connect s $peerIp — dodajem kao kandidata (:7000) i odmah okidam /info pokušaj!",
         )
         infoClient.addCandidate(peerIp, AirPlayInfoClient.DEFAULT_AIRPLAY_PORT, "BMW /ctrl-int/1/connect")
         if (activeCarNetInfo.get() != null && !airPlayInfoSucceeded.get()) {
-            ensureAirPlayProbeRunning(sessionGen.get())
+            ensureAirPlayProbeRunning(gen)
         } else {
             infoClient.triggerImmediateRetry()
         }
     }
 
     private fun handleMdnsAirPlayDiscovered(service: AirPlayMdnsBrowser.DiscoveredAirPlayService) {
+        if (!_state.value.isRunning) return
+        val gen = sessionGen.get()
         service.featuresAnalysis?.let { analysis ->
             _state.update { it.copy(phase2VerdictHr = analysis.phase2VerdictHr()) }
         }
@@ -1014,7 +1057,7 @@ class ProbeOrchestrator(
             infoClient.addCandidate(addr, service.port, "mDNS _airplay._tcp (${service.serviceName})")
         }
         if (activeCarNetInfo.get() != null && !airPlayInfoSucceeded.get()) {
-            ensureAirPlayProbeRunning(sessionGen.get())
+            ensureAirPlayProbeRunning(gen)
         } else {
             infoClient.triggerImmediateRetry()
         }

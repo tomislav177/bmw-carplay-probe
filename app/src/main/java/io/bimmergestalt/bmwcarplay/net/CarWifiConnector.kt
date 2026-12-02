@@ -67,6 +67,7 @@ class CarWifiConnector(
     private val wifiManager =
         appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
+    private val callbackLock = Any()
     private val specifierCallback = AtomicReference<ConnectivityManager.NetworkCallback?>(null)
     private val passiveCallback = AtomicReference<ConnectivityManager.NetworkCallback?>(null)
     private val activeNetwork = AtomicReference<Network?>(null)
@@ -95,7 +96,7 @@ class CarWifiConnector(
         onConnected: (CarNetworkInfo) -> Unit,
         onLinkUpdated: (CarNetworkInfo) -> Unit,
         onLost: (reasonHr: String) -> Unit,
-    ) {
+    ) = synchronized(callbackLock) {
         stopPassiveObserver()
         val cleanTarget = targetSsid.trim()
         if (cleanTarget.isEmpty()) return
@@ -147,7 +148,9 @@ class CarWifiConnector(
             }
         }
 
-        passiveCallback.set(cb)
+        passiveCallback.getAndSet(cb)?.let { old ->
+            runCatching { connectivityManager.unregisterNetworkCallback(old) }
+        }
         try {
             connectivityManager.registerNetworkCallback(passiveRequest, cb)
             logger.log("WIFI", "Pasivni Wi-Fi monitor aktivan za \"$cleanTarget\" (detektira ručno spajanje kad specifier nije aktivan)")
@@ -168,7 +171,7 @@ class CarWifiConnector(
         onLinkUpdated: (CarNetworkInfo) -> Unit,
         onUnavailable: (reasonHr: String) -> Unit,
         onLost: (reasonHr: String) -> Unit,
-    ) {
+    ) = synchronized(callbackLock) {
         releaseSpecifierOnly()
         if (connectedToCarWifi.get() && activeNetwork.get() != null) {
             releaseActiveBinding()
@@ -291,6 +294,10 @@ class CarWifiConnector(
 
             override fun onLost(network: Network) {
                 runCatching {
+                    // Release this lost specifier callback so passive/manual reconnect is never blocked
+                    if (specifierCallback.compareAndSet(this, null)) {
+                        runCatching { connectivityManager.unregisterNetworkCallback(this) }
+                    }
                     handleNetworkLost(network, ssid, onLost)
                 }.onFailure { e ->
                     logger.log("WIFI", "GREŠKA u specifier onLost: ${e.message}")
@@ -298,7 +305,9 @@ class CarWifiConnector(
             }
         }
 
-        specifierCallback.set(callback)
+        specifierCallback.getAndSet(callback)?.let { old ->
+            runCatching { connectivityManager.unregisterNetworkCallback(old) }
+        }
         logger.log(
             "WIFI",
             "Pozivam ConnectivityManager.requestNetwork za \"$ssid\" (timeout=${SPECIFIER_TIMEOUT_MS / 1000}s — kad se pojavi Samsung prozor, klikni Poveži / Connect)...",
@@ -359,7 +368,7 @@ class CarWifiConnector(
     /**
      * Releases all active Wi-Fi requests, passive observers, multicast lock, and process binding.
      */
-    fun release() {
+    fun release() = synchronized(callbackLock) {
         releaseSpecifierOnly()
         stopPassiveObserver()
         releaseActiveBinding()

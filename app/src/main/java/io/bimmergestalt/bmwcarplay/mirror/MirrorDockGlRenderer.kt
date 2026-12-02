@@ -127,6 +127,7 @@ class MirrorDockGlRenderer(
     private val focusedSlotRef = AtomicReference<Int?>(null)
     private val lastActivePkgRef = AtomicReference<String?>(null)
     private val lastA11yActiveRef = AtomicBoolean(false)
+    private val lastSpotifyWebFgRef = AtomicBoolean(false)
 
     private val statusTitleRef = AtomicReference("Zrcaljenje zaslona — pokretanje…")
     private val statusDetailRef = AtomicReference("Potvrdi 'Započni odmah' za prijenos zaslona na BMW")
@@ -168,10 +169,14 @@ class MirrorDockGlRenderer(
             if (!running.get()) return
             val now = SystemClock.uptimeMillis()
 
-            // Passively track active foreground app & accessibility readiness for live dock feedback
+            // Passively track active foreground app, Spotify Web Activity, & accessibility readiness for live dock feedback
             val fgPkg = BmwTouchAccessibilityService.foregroundPackage.value
             val a11yOk = BmwTouchAccessibilityService.isActive.value
-            if (fgPkg != lastActivePkgRef.getAndSet(fgPkg) || a11yOk != lastA11yActiveRef.getAndSet(a11yOk)) {
+            val spotifyWebFg = io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerActivity.isForeground.get()
+            if (fgPkg != lastActivePkgRef.getAndSet(fgPkg) ||
+                a11yOk != lastA11yActiveRef.getAndSet(a11yOk) ||
+                spotifyWebFg != lastSpotifyWebFgRef.getAndSet(spotifyWebFg)
+            ) {
                 dockDirty.set(true)
             }
             if ((now - lastDockClockRefreshMs) >= DOCK_CLOCK_REFRESH_MS) {

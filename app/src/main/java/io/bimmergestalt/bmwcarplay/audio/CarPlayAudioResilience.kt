@@ -1,11 +1,15 @@
 package io.bimmergestalt.bmwcarplay.audio
 
+import java.net.PortUnreachableException
+import java.net.SocketException
+
 /**
  * Pure-Kotlin wireless CarPlay audio resilience helpers:
  *
- * 1. **RTCP Retransmit Request parser** (`PT = 0xD5` / `0xD6`): parses the 8-byte mini-RTCP
- *    packet sent by the head unit to our advertised `controlPort` when a 2.4 GHz Wi-Fi UDP audio
- *    packet is lost or delayed (`[0x80][0xD5|0xD6][0x00][0x01][firstSeq BE16][count BE16]`).
+ * 1. **RTCP Retransmit Request parser (`PT = 0xD5`) & Response framer (`PT = 0xD6`)**: parses the
+ *    8-byte mini-RTCP request sent by the head unit to our advertised `controlPort` when a 2.4 GHz
+ *    Wi-Fi UDP audio packet is lost (`[0x80][0xD5][0x00][0x01][firstSeq BE16][count BE16]`) and
+ *    wraps cached encrypted RTP wire packets with the 4-byte AirTunes `0xD6` retransmit header.
  * 2. **[RtpResendRingBuffer]**: thread-safe 512-packet circular cache of exact encrypted RTP wire
  *    packets (~10.9 s at 48 kHz AAC-LC), aligned with AirTunes's 9-bit sequence wrap window.
  * 3. **[AudioPacerPolicy]**: monotonic wall-clock pacing math that smooths Android `AudioRecord`
@@ -15,7 +19,7 @@ package io.bimmergestalt.bmwcarplay.audio
 object CarPlayAudioResilience {
 
     const val PT_RETRANSMIT_REQUEST = 0xD5
-    const val PT_RETRANSMIT_ALT = 0xD6
+    const val PT_RETRANSMIT_RESPONSE = 0xD6
     const val MIN_RETRANSMIT_PACKET_BYTES = 8
     const val MAX_RETRANSMIT_BURST = 16
     const val DEFAULT_RESEND_CACHE_CAPACITY = 512
@@ -30,8 +34,8 @@ object CarPlayAudioResilience {
     }
 
     /**
-     * Parses an incoming RTCP retransmit request packet from the head unit.
-     * Returns `null` if the datagram is too short, not RTP/RTCP v2, or not a retransmit request.
+     * Parses an incoming RTCP retransmit request packet (`PT = 0xD5`) from the head unit.
+     * Returns `null` if the datagram is too short, not RTP/RTCP v2, not `0xD5`, or has `count == 0`.
      */
     fun parseRetransmitRequest(data: ByteArray, length: Int = data.size): RetransmitRequest? {
         val len = minOf(length, data.size)
@@ -41,16 +45,58 @@ object CarPlayAudioResilience {
         if (version != 2) return null
 
         val pt = data[1].toInt() and 0xFF
-        if (pt != PT_RETRANSMIT_REQUEST && pt != PT_RETRANSMIT_ALT) return null
+        if (pt != PT_RETRANSMIT_REQUEST) return null
 
         val firstSeq = ((data[4].toInt() and 0xFF) shl 8) or (data[5].toInt() and 0xFF)
         val rawCount = ((data[6].toInt() and 0xFF) shl 8) or (data[7].toInt() and 0xFF)
-        val clampedCount = if (rawCount <= 0) 1 else rawCount.coerceAtMost(MAX_RETRANSMIT_BURST)
+        if (rawCount <= 0) return null
+        val clampedCount = rawCount.coerceAtMost(MAX_RETRANSMIT_BURST)
         return RetransmitRequest(
             payloadType = pt,
             firstSequence = firstSeq,
             count = clampedCount,
         )
+    }
+
+    /**
+     * Wraps a cached encrypted RTP audio wire packet with the 4-byte AirTunes/CarPlay RTCP
+     * Retransmit Response header (`[0x80, 0xD6, 0x00, 0x00] + originalRtpWire`) for sending back
+     * over the audio control socket.
+     */
+    fun buildRetransmitResponse(originalRtpWire: ByteArray): ByteArray {
+        val out = ByteArray(4 + originalRtpWire.size)
+        out[0] = 0x80.toByte()
+        out[1] = PT_RETRANSMIT_RESPONSE.toByte()
+        out[2] = 0x00
+        out[3] = 0x00
+        System.arraycopy(originalRtpWire, 0, out, 4, originalRtpWire.size)
+        return out
+    }
+
+    /**
+     * Detects ICMP Port Unreachable errors on connected UDP sockets across Android versions.
+     * Android 17 frequently surfaces ICMP Port Unreachable as `SocketException("sendto failed: ECONNREFUSED")`
+     * (wrapping `ErrnoException`) instead of `PortUnreachableException`.
+     */
+    fun isPortUnreachableError(t: Throwable?): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (cur is PortUnreachableException) return true
+            val msg = cur.message.orEmpty()
+            if (cur is SocketException || cur.javaClass.simpleName == "ErrnoException") {
+                if (
+                    msg.contains("ECONNREFUSED", ignoreCase = true) ||
+                    msg.contains("Port unreachable", ignoreCase = true) ||
+                    msg.contains("Connection refused", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
     }
 }
 
@@ -132,12 +178,17 @@ object AudioPacerPolicy {
     }
 
     /**
-     * Computes the next monotonic send deadline, re-anchoring cleanly to `nowNs + intervalNs` if
-     * the thread was stalled longer than [RESYNC_LAG_THRESHOLD_NS] (prevents burst storms).
+     * Computes the next monotonic send deadline:
+     * - Preserves zero-drift phase lock under normal scheduler jitter.
+     * - Enforces a minimum `0.75 * intervalNs` spacing floor after moderate stalls (`22..120 ms`)
+     *   so queued frames catch up smoothly instead of dumping back-to-back 0 ms UDP bursts.
+     * - Re-anchors cleanly to `nowNs + intervalNs` if stalled longer than [RESYNC_LAG_THRESHOLD_NS].
      */
     fun nextDeadlineNanos(prevDeadlineNs: Long, nowNs: Long, intervalNs: Long): Long {
         if (prevDeadlineNs <= 0L) return nowNs + intervalNs
         if ((nowNs - prevDeadlineNs) > RESYNC_LAG_THRESHOLD_NS) return nowNs + intervalNs
-        return prevDeadlineNs + intervalNs
+        val ideal = prevDeadlineNs + intervalNs
+        val minSpaced = nowNs + (intervalNs * 3L) / 4L
+        return if (ideal < minSpaced) minSpaced else ideal
     }
 }

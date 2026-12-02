@@ -51,9 +51,13 @@ class SpotifyWebPlayerActivity : AppCompatActivity() {
         }
         binding.btnSpotifyBackground.setOnClickListener {
             if (app.orchestrator.state.value.isRunning) {
-                // Keep Activity warm on the back stack so WebView stays attached to a Window
-                // while Google Maps is displayed on the BMW screen.
+                // Return immediately to Google Maps / previous app; if MainActivity's
+                // background anchor is alive, also finish this Activity so it doesn't
+                // stay stacked above MainActivity while WebView keeps playing seamlessly.
                 moveTaskToBack(true)
+                if (app.spotifyWebHost.hasBackgroundAnchor) {
+                    finish()
+                }
             } else {
                 finish()
             }
@@ -128,6 +132,10 @@ class SpotifyWebPlayerActivity : AppCompatActivity() {
                     } else {
                         binding.txtSpotifyErrorBanner.visibility = View.GONE
                     }
+
+                    val isLoginPage = st.currentUrl?.contains("accounts.spotify.com", ignoreCase = true) == true
+                    binding.txtSpotifyLoginHint.visibility =
+                        if (isLoginPage && st.errorMessageHr.isNullOrBlank()) View.VISIBLE else View.GONE
                 }
             }
         }

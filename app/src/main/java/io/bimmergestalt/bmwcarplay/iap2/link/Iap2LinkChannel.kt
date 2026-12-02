@@ -23,6 +23,11 @@ class Iap2LinkChannel(
     private val onLinkClosed: (reasonHr: String) -> Unit = {},
 ) : Closeable {
 
+    private data class TxBatch(
+        val bytes: ByteArray,
+        val logs: List<Pair<String, ByteArray>>,
+    )
+
     private val engineLock = Any()
     private val engine = Iap2LinkEngine()
 
@@ -32,6 +37,10 @@ class Iap2LinkChannel(
     private val readyNotified = AtomicBoolean(false)
 
     private val controlRxQueue = LinkedBlockingQueue<ByteArray>(512)
+    private val txQueue = LinkedBlockingQueue<TxBatch>(512)
+
+    @Volatile
+    private var txThread: Thread? = null
 
     val isAlive: Boolean get() = alive.get() && !closed.get() && !stream.isClosed
 
@@ -42,21 +51,22 @@ class Iap2LinkChannel(
     fun maxControlPayloadLength(): Int = synchronized(engineLock) { engine.maxControlPayloadLength() }
 
     /**
-     * Starts link negotiation, RX reader thread, and heartbeat/retransmit timer thread.
+     * Starts link negotiation, dedicated ordered TX writer, RX reader thread, and heartbeat/retransmit timer thread.
      */
     fun start() {
         if (!alive.compareAndSet(false, true)) return
 
-        val initialTx: ByteArray
-        val initialLogs: List<Pair<String, ByteArray>>
+        txThread = Thread(::txWriterLoop, "iap2-link-tx").apply {
+            isDaemon = true
+            start()
+        }
+
         val initialEvents: List<Iap2LinkEngine.Event>
         synchronized(engineLock) {
             engine.start(nowMs())
-            initialTx = engine.drainOutgoingBytes()
-            initialLogs = engine.drainOutgoingFrameLogs()
+            enqueueTxLocked()
             initialEvents = engine.drainEvents()
         }
-        flushTx(initialTx, initialLogs)
         dispatchEvents(initialEvents)
 
         Thread(::readerLoop, "iap2-link-rx").apply {
@@ -88,18 +98,17 @@ class Iap2LinkChannel(
      */
     fun sendControl(payload: ByteArray, awaitAck: Boolean = true): Boolean {
         if (!isAlive) return false
-        val txBytes: ByteArray
-        val txLogs: List<Pair<String, ByteArray>>
         val events: List<Iap2LinkEngine.Event>
         val accepted: Boolean
         synchronized(engineLock) {
             accepted = engine.sendControlPayload(payload, nowMs(), awaitAck = awaitAck)
-            txBytes = engine.drainOutgoingBytes()
-            txLogs = engine.drainOutgoingFrameLogs()
+            if (accepted) {
+                enqueueTxLocked()
+            } else {
+                engine.drainOutgoingBytes()
+                engine.drainOutgoingFrameLogs()
+            }
             events = engine.drainEvents()
-        }
-        if (accepted) {
-            flushTx(txBytes, txLogs)
         }
         dispatchEvents(events)
         return accepted
@@ -119,6 +128,39 @@ class Iap2LinkChannel(
         closeInternal("Zatvoreno na zahtjev korisnika/sesije")
     }
 
+    private fun enqueueTxLocked() {
+        val bytes = engine.drainOutgoingBytes()
+        val logs = engine.drainOutgoingFrameLogs()
+        if (bytes.isEmpty()) return
+        if (!txQueue.offer(TxBatch(bytes, logs))) {
+            logger.log("IAP2-LINK", "UPOZORENJE: TX red je pun — odbacujem najstariji izlazni batch")
+            txQueue.poll()
+            txQueue.offer(TxBatch(bytes, logs))
+        }
+    }
+
+    private fun txWriterLoop() {
+        while (isAlive) {
+            val batch = try {
+                txQueue.poll(250L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                return
+            } ?: continue
+            if (!isAlive) return
+            for ((label, frameBytes) in batch.logs) {
+                logger.logPacket("IAP2-LINK", label, frameBytes)
+            }
+            try {
+                stream.write(batch.bytes)
+            } catch (e: IOException) {
+                if (!closed.get()) {
+                    closeInternal("Greška pri pisanju na RFCOMM: ${e.message}")
+                }
+                return
+            }
+        }
+    }
+
     private fun readerLoop() {
         val buf = ByteArray(4096)
         try {
@@ -133,17 +175,13 @@ class Iap2LinkChannel(
                 val chunk = buf.copyOf(readCount)
                 logger.logPacket("IAP2-LINK", "RX RFCOMM sirovi paket", chunk)
 
-                val txBytes: ByteArray
-                val txLogs: List<Pair<String, ByteArray>>
                 val events: List<Iap2LinkEngine.Event>
                 synchronized(engineLock) {
                     engine.onBytesReceived(chunk, nowMs())
-                    txBytes = engine.drainOutgoingBytes()
-                    txLogs = engine.drainOutgoingFrameLogs()
+                    // Enqueue outgoing link ACKs inside engineLock in strict sequence order BEFORE waking CSM threads
+                    enqueueTxLocked()
                     events = engine.drainEvents()
                 }
-                // CRITICAL: Flush outgoing link ACKs BEFORE waking CSM threads via dispatchEvents()!
-                flushTx(txBytes, txLogs)
                 dispatchEvents(events)
             }
         } catch (e: IOException) {
@@ -165,29 +203,13 @@ class Iap2LinkChannel(
                 return
             }
             if (!isAlive) return
-            val txBytes: ByteArray
-            val txLogs: List<Pair<String, ByteArray>>
             val events: List<Iap2LinkEngine.Event>
             synchronized(engineLock) {
                 engine.tick(nowMs())
-                txBytes = engine.drainOutgoingBytes()
-                txLogs = engine.drainOutgoingFrameLogs()
+                enqueueTxLocked()
                 events = engine.drainEvents()
             }
-            flushTx(txBytes, txLogs)
             dispatchEvents(events)
-        }
-    }
-
-    private fun flushTx(bytes: ByteArray, logs: List<Pair<String, ByteArray>>) {
-        if (bytes.isEmpty()) return
-        for ((label, frameBytes) in logs) {
-            logger.logPacket("IAP2-LINK", label, frameBytes)
-        }
-        try {
-            stream.write(bytes)
-        } catch (e: IOException) {
-            closeInternal("Greška pri pisanju na RFCOMM: ${e.message}")
         }
     }
 
@@ -254,6 +276,9 @@ class Iap2LinkChannel(
     private fun closeInternal(reasonHr: String) {
         if (!closed.compareAndSet(false, true)) return
         alive.set(false)
+        txThread?.interrupt()
+        txThread = null
+        txQueue.clear()
         readyLatch.countDown()
         stream.close()
         logger.log("IAP2-LINK", "iAP2 Link zatvoren: $reasonHr")

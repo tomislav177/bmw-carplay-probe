@@ -20,14 +20,19 @@ class SpotifyWebPolicyTest {
     }
 
     @Test
-    fun shouldBlockExternalNavigation_allowsHttpHttpsAndBlocksAppSchemes() {
+    fun shouldBlockExternalNavigation_allowsHttpsAllowlistAndBlocksCleartextAndAppSchemes() {
         assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("https://open.spotify.com/"))
         assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("https://accounts.spotify.com/en/login"))
         assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("https://accounts.google.com/o/oauth2/v2/auth"))
-        assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("http://open.spotify.com/playlist/123"))
         assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("about:blank"))
         assertFalse(SpotifyWebPolicy.shouldBlockExternalNavigation("blob:https://open.spotify.com/abc"))
 
+        // Cleartext HTTP, arbitrary external hosts, and dangerous schemes are blocked
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("http://open.spotify.com/playlist/123"))
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("https://evil.example.com/phish"))
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("data:text/html,<script>alert(1)</script>"))
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("javascript:alert(1)"))
+        assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("file:///etc/hosts"))
         assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("spotify:track:123456"))
         assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("intent://open.spotify.com/#Intent;scheme=https;end"))
         assertTrue(SpotifyWebPolicy.shouldBlockExternalNavigation("market://details?id=com.spotify.music"))
@@ -37,30 +42,56 @@ class SpotifyWebPolicyTest {
     }
 
     @Test
-    fun isSpotifyWebOrigin_matchesOnlyOpenSpotifyHost() {
+    fun isSpotifyWebOrigin_matchesOnlyHttpsOpenSpotifyHost() {
         assertTrue(SpotifyWebPolicy.isSpotifyWebOrigin("https://open.spotify.com/"))
         assertTrue(SpotifyWebPolicy.isSpotifyWebOrigin("https://open.spotify.com/collection/tracks"))
+        assertFalse(SpotifyWebPolicy.isSpotifyWebOrigin("http://open.spotify.com/"))
         assertFalse(SpotifyWebPolicy.isSpotifyWebOrigin("https://accounts.spotify.com/login"))
         assertFalse(SpotifyWebPolicy.isSpotifyWebOrigin("https://evil-open.spotify.com.example.com/"))
         assertFalse(SpotifyWebPolicy.isSpotifyWebOrigin(null))
     }
 
     @Test
-    fun filterGrantableWebPermissions_grantsOnlyProtectedMediaId() {
+    fun filterGrantableWebPermissions_grantsProtectedMediaIdOnlyOnOpenSpotifyOrigin() {
         val granted = SpotifyWebPolicy.filterGrantableWebPermissions(
-            arrayOf(
+            requestedResources = arrayOf(
                 "android.webkit.resource.AUDIO_CAPTURE",
                 SpotifyWebPolicy.RESOURCE_PROTECTED_MEDIA_ID,
                 "android.webkit.resource.VIDEO_CAPTURE",
             ),
+            originUrl = "https://open.spotify.com/",
         )
         assertArrayEquals(arrayOf(SpotifyWebPolicy.RESOURCE_PROTECTED_MEDIA_ID), granted)
 
+        // Never grant Widevine DRM to non-open.spotify.com origins or HTTP
+        assertEquals(
+            0,
+            SpotifyWebPolicy.filterGrantableWebPermissions(
+                requestedResources = arrayOf(SpotifyWebPolicy.RESOURCE_PROTECTED_MEDIA_ID),
+                originUrl = "https://accounts.spotify.com/",
+            ).size,
+        )
+        assertEquals(
+            0,
+            SpotifyWebPolicy.filterGrantableWebPermissions(
+                requestedResources = arrayOf(SpotifyWebPolicy.RESOURCE_PROTECTED_MEDIA_ID),
+                originUrl = "http://open.spotify.com/",
+            ).size,
+        )
+        assertEquals(
+            0,
+            SpotifyWebPolicy.filterGrantableWebPermissions(
+                requestedResources = arrayOf(SpotifyWebPolicy.RESOURCE_PROTECTED_MEDIA_ID),
+                originUrl = null,
+            ).size,
+        )
+
         val deniedAll = SpotifyWebPolicy.filterGrantableWebPermissions(
-            arrayOf("android.webkit.resource.AUDIO_CAPTURE", "android.webkit.resource.VIDEO_CAPTURE"),
+            requestedResources = arrayOf("android.webkit.resource.AUDIO_CAPTURE", "android.webkit.resource.VIDEO_CAPTURE"),
+            originUrl = "https://open.spotify.com/",
         )
         assertEquals(0, deniedAll.size)
-        assertEquals(0, SpotifyWebPolicy.filterGrantableWebPermissions(null).size)
+        assertEquals(0, SpotifyWebPolicy.filterGrantableWebPermissions(null, "https://open.spotify.com/").size)
     }
 
     @Test
@@ -83,13 +114,24 @@ class SpotifyWebPolicyTest {
                 externalMusicActive = true,
             ),
         )
-        // Paused in background, nothing else playing -> resume Spotify Web
+        // Paused in background, Spotify Web was last active player -> resume Spotify Web
         assertTrue(
             SpotifyWebPolicy.shouldRouteMediaCommandToWebPlayer(
                 webActive = true,
                 webPlaying = false,
                 webUiVisible = false,
                 externalMusicActive = false,
+                webWasLastActivePlayer = true,
+            ),
+        )
+        // Auto-started idle Spotify Web in background when TuneIn/NewPipe was last active -> do NOT hijack Play!
+        assertFalse(
+            SpotifyWebPolicy.shouldRouteMediaCommandToWebPlayer(
+                webActive = true,
+                webPlaying = false,
+                webUiVisible = false,
+                externalMusicActive = false,
+                webWasLastActivePlayer = false,
             ),
         )
         // Paused in background while TuneIn is actively playing -> let TuneIn keep steering-wheel keys!
@@ -108,6 +150,7 @@ class SpotifyWebPolicyTest {
                 webPlaying = false,
                 webUiVisible = true,
                 externalMusicActive = true,
+                webWasLastActivePlayer = false,
             ),
         )
     }
@@ -142,7 +185,8 @@ class SpotifyWebPolicyTest {
         assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("playback-position"))
         assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("__bmwVolHooked"))
         assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("enforceFullVolume"))
-        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("rawVolPct"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("__bmwPendingVolClampPct"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("isRemoteConnectActive"))
     }
 
     @Test
