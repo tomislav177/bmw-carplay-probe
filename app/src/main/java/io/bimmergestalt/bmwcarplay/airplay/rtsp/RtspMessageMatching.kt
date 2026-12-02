@@ -95,4 +95,43 @@ object RtspMessageMatching {
         consecutiveTimeouts: Int,
         maxConsecutiveTimeouts: Int = DEFAULT_MAX_CONSECUTIVE_FEEDBACK_TIMEOUTS,
     ): Boolean = consecutiveTimeouts < maxConsecutiveTimeouts
+
+    /**
+     * Returns `true` when [t] (or its immediate cause chain) proves that the RTSP control TCP
+     * socket was already closed by the head unit (`EOF`, `Broken pipe`, `Connection reset`, etc.)
+     * and must NOT be swallowed into a fallback display mode.
+     */
+    fun isControlSocketClosedError(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 4) {
+            if (cur is java.io.EOFException) return true
+            val msg = cur.message.orEmpty()
+            if (msg.contains("EOF", ignoreCase = true) ||
+                msg.contains("Broken pipe", ignoreCase = true) ||
+                msg.contains("Connection reset", ignoreCase = true) ||
+                msg.contains("Socket closed", ignoreCase = true) ||
+                msg.contains("EPIPE", ignoreCase = true) ||
+                msg.contains("ECONNRESET", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    /**
+     * Returns `true` when an early CarPlay RTSP setup failure message indicates BMW closed the
+     * TCP control channel during bring-up/reconnect so a single 2.2 s automatic recovery retry
+     * should run while BMW Wi-Fi is still up.
+     */
+    fun shouldAutoRetryEarlySessionError(reasonHr: String): Boolean =
+        reasonHr.contains("EOF", ignoreCase = true) ||
+            reasonHr.contains("reset", ignoreCase = true) ||
+            reasonHr.contains("Broken pipe", ignoreCase = true) ||
+            reasonHr.contains("EPIPE", ignoreCase = true) ||
+            reasonHr.contains("ECONNRESET", ignoreCase = true) ||
+            reasonHr.contains("Socket closed", ignoreCase = true)
 }

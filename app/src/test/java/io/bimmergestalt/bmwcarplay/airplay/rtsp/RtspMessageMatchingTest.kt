@@ -75,4 +75,31 @@ class RtspMessageMatchingTest {
         assertFalse(RtspMessageMatching.shouldContinueAfterFeedbackTimeout(3))
         assertFalse(RtspMessageMatching.shouldContinueAfterFeedbackTimeout(4))
     }
+
+    @Test
+    fun detectsClosedControlSocketErrorsAndAllowsFallbackOnlyForNonFatalErrors() {
+        assertTrue(
+            RtspMessageMatching.isControlSocketClosedError(
+                java.io.IOException("BMW zatvorio RTSP kontrolni socket (EOF) čekajući odgovor na GET /info"),
+            ),
+        )
+        assertTrue(RtspMessageMatching.isControlSocketClosedError(java.io.IOException("Broken pipe")))
+        assertTrue(RtspMessageMatching.isControlSocketClosedError(java.io.EOFException("eof")))
+        assertTrue(
+            RtspMessageMatching.isControlSocketClosedError(
+                RuntimeException("wrapper", java.net.SocketException("Connection reset")),
+            ),
+        )
+        assertFalse(RtspMessageMatching.isControlSocketClosedError(java.net.SocketTimeoutException("Read timed out")))
+        assertFalse(RtspMessageMatching.isControlSocketClosedError(IllegalStateException("bplist parse error")))
+    }
+
+    @Test
+    fun earlySessionRetryMatchesEofResetAndBrokenPipeFromLiveLog() {
+        assertTrue(RtspMessageMatching.shouldAutoRetryEarlySessionError("BMW zatvorio RTSP kontrolni socket (EOF)"))
+        assertTrue(RtspMessageMatching.shouldAutoRetryEarlySessionError("Broken pipe"))
+        assertTrue(RtspMessageMatching.shouldAutoRetryEarlySessionError("Connection reset by peer"))
+        assertTrue(RtspMessageMatching.shouldAutoRetryEarlySessionError("write failed: EPIPE"))
+        assertFalse(RtspMessageMatching.shouldAutoRetryEarlySessionError("Sve 3 HomeKit pairing strategije odbijene"))
+    }
 }

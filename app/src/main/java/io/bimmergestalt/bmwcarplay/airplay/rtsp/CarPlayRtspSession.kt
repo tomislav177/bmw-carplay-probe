@@ -22,6 +22,7 @@ import io.bimmergestalt.bmwcarplay.mirror.MirrorDockGlRenderer
 import io.bimmergestalt.bmwcarplay.mirror.ScreenCaptureManager
 import io.bimmergestalt.bmwcarplay.net.CarWifiConnector
 import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPlayerHost
+import io.bimmergestalt.bmwcarplay.spotifyweb.SpotifyWebPolicy
 import io.bimmergestalt.bmwcarplay.video.CarPlayVideoSender
 import io.bimmergestalt.bmwcarplay.video.TestPatternRenderer
 import java.io.ByteArrayOutputStream
@@ -224,6 +225,7 @@ class CarPlayRtspSession(
     private val viap2KeepaliveCount = AtomicInteger(0)
     private val lastVirtualIap2Status = AtomicReference<String?>(null)
     private val dumpedHidKinds = ConcurrentHashMap<CarPlayHidDecoder.DeviceKind, AtomicInteger>()
+    private val lastCarAudioTakeAtMs = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
     private var lastNoUserInputLogMs: Long = 0L
@@ -289,6 +291,21 @@ class CarPlayRtspSession(
         sessionOnEnded = onEnded
         sessionSpotifyWebHost = spotifyWebHost
         spotifyWebHost?.setOnPlaybackStartedListener {
+            val nowMs = SystemClock.uptimeMillis()
+            val carTookAt = lastCarAudioTakeAtMs.get()
+            if (!SpotifyWebPolicy.shouldAllowFmAudioRetakeAfterCarTake(
+                    carOwnsAudio = audioOwnership.takenByCar,
+                    nowMs = nowMs,
+                    carTookAudioAtMs = carTookAt,
+                )
+            ) {
+                val elapsed = (nowMs - carTookAt).coerceAtLeast(0L)
+                logger.log(
+                    "AUDIO",
+                    "Ignoriram prerani Spotify Web start (${elapsed}ms < ${SpotifyWebPolicy.FM_TAKE_SETTLE_MS}ms nakon BMW preuzimanja zvuka — sprječavam borbu za zvuk)",
+                )
+                return@setOnPlaybackStartedListener
+            }
             audioSenderRef.get()?.releasePauseFocusForLocalPlayback("Spotify Web počeo svirati")
             attemptUserInitiatedAudioRetake("Spotify Web Player pokrenuo reprodukciju")
         }
@@ -717,6 +734,7 @@ class CarPlayRtspSession(
         viap2KeepaliveCount.set(0)
         lastVirtualIap2Status.set(null)
         dumpedHidKinds.clear()
+        lastCarAudioTakeAtMs.set(0L)
         lastNoUserInputLogMs = 0L
         suppressedNoUserInputCount.set(0)
     }
@@ -993,6 +1011,13 @@ class CarPlayRtspSession(
                 audioLatencies = parsedAudioLatencies,
             )
         } catch (e: Exception) {
+            if (RtspMessageMatching.isControlSocketClosedError(e) || controlSocket?.isClosed == true) {
+                logger.log(
+                    "CARPLAY-RTSP",
+                    "Kriptirani GET /info prekinut zatvaranjem socketa (${e.message}) — prekidam sesiju radi čistog ponovnog spajanja",
+                )
+                throw e
+            }
             logger.log("CARPLAY-RTSP", "Upozorenje pri kriptiranom GET /info: ${e.message}")
             fallbackDisplay(initialKeepAliveStatsAsBody, "Fallback 800×480")
         }
@@ -1359,6 +1384,7 @@ class CarPlayRtspSession(
                 if (audioTransferType != null) {
                     val actions = audioOwnership.onCarAudioTransfer(audioTransferType!!)
                     if (audioTransferType == AudioOwnershipStateMachine.TRANSFER_TAKE) {
+                        lastCarAudioTakeAtMs.set(SystemClock.uptimeMillis())
                         synchronized(retakeConfirmLock) {
                             retakeConfirmLock.notifyAll()
                         }

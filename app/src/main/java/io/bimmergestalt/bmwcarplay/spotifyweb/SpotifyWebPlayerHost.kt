@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -73,6 +75,10 @@ class SpotifyWebPlayerHost(
     private val onPlaybackStartedRef = AtomicReference<(() -> Unit)?>(null)
     private val widevineLogged = AtomicBoolean(false)
     private val wasLastMediaPlayerFlag = AtomicBoolean(false)
+    private val lastPauseCommandAtMs = AtomicLong(0L)
+    private val pauseEchoSuppressUntilMs = AtomicLong(0L)
+    private val resyncLock = Any()
+    private var pendingResyncRunnable: Runnable? = null
 
     @Volatile
     private var currentMainFrameUrl: String? = null
@@ -291,6 +297,17 @@ class SpotifyWebPlayerHost(
     /** Pauses Spotify Web playback cleanly (e.g., on BMW FM radio handoff or car disconnect) from any thread. */
     fun pausePlayback(reason: String) {
         if (!_state.value.isActive) return
+        val nowMs = SystemClock.uptimeMillis()
+        val prevPauseAt = lastPauseCommandAtMs.get()
+        if (!SpotifyWebPolicy.shouldIssuePauseCommand(nowMs, prevPauseAt)) {
+            _state.update { it.copy(isPlaying = false) }
+            return
+        }
+        if (!lastPauseCommandAtMs.compareAndSet(prevPauseAt, nowMs)) {
+            _state.update { it.copy(isPlaying = false) }
+            return
+        }
+        pauseEchoSuppressUntilMs.set(nowMs + SpotifyWebPolicy.PAUSE_ECHO_SUPPRESS_MS)
         runOnMain {
             val view = webView ?: return@runOnMain
             logger.log("SPOTIFY-WEB", "Pauziram Spotify Web Player ($reason)")
@@ -304,6 +321,13 @@ class SpotifyWebPlayerHost(
         if (!_state.value.isActive) return false
         if (command == SpotifyWebPolicy.MediaCommand.PLAY || command == SpotifyWebPolicy.MediaCommand.PLAY_PAUSE) {
             wasLastMediaPlayerFlag.set(true)
+            lastPauseCommandAtMs.set(0L)
+            pauseEchoSuppressUntilMs.set(0L)
+            cancelPendingStateResync()
+        } else if (command == SpotifyWebPolicy.MediaCommand.PAUSE) {
+            val nowMs = SystemClock.uptimeMillis()
+            lastPauseCommandAtMs.set(nowMs)
+            pauseEchoSuppressUntilMs.set(nowMs + SpotifyWebPolicy.PAUSE_ECHO_SUPPRESS_MS)
         }
         runOnMain {
             val view = webView ?: return@runOnMain
@@ -330,6 +354,9 @@ class SpotifyWebPlayerHost(
         currentMainFrameUrl = null
         widevineLogged.set(false)
         wasLastMediaPlayerFlag.set(false)
+        lastPauseCommandAtMs.set(0L)
+        pauseEchoSuppressUntilMs.set(0L)
+        cancelPendingStateResync()
 
         if (view != null) {
             view.allowBackgroundPlayback = false
@@ -582,6 +609,25 @@ class SpotifyWebPlayerHost(
             // Reject any bridge calls unless main frame is strictly on https://open.spotify.com
             if (!SpotifyWebPolicy.isSpotifyWebOrigin(currentMainFrameUrl)) return
 
+            val nowMs = SystemClock.uptimeMillis()
+            if (!playing) {
+                // JS confirmed paused -> immediately lift echo suppression so any genuine subsequent
+                // user Play tap works with zero latency.
+                pauseEchoSuppressUntilMs.set(0L)
+                cancelPendingStateResync()
+            } else {
+                val suppressUntil = pauseEchoSuppressUntilMs.get()
+                if (SpotifyWebPolicy.shouldSuppressPlayStateEcho(
+                        reportedPlaying = true,
+                        nowMs = nowMs,
+                        pauseSuppressUntilMs = suppressUntil,
+                    )
+                ) {
+                    scheduleStateResyncAfter((suppressUntil - nowMs).coerceAtLeast(60L) + 60L)
+                    return
+                }
+            }
+
             val cleanedTrack = SpotifyWebPolicy.cleanTrackLabel(title, artist, docTitle)
             var startedTransition = false
             var prevPlaying = false
@@ -612,6 +658,35 @@ class SpotifyWebPlayerHost(
             if (startedTransition) {
                 onPlaybackStartedRef.get()?.invoke()
             }
+        }
+    }
+
+    private fun scheduleStateResyncAfter(delayMs: Long) {
+        synchronized(resyncLock) {
+            pendingResyncRunnable?.let { mainHandler.removeCallbacks(it) }
+            val runnable = Runnable {
+                synchronized(resyncLock) {
+                    pendingResyncRunnable = null
+                }
+                val view = webView ?: return@Runnable
+                if (SpotifyWebPolicy.isSpotifyWebOrigin(currentMainFrameUrl)) {
+                    view.evaluateJavascript(
+                        "try { if (typeof window.__bmwForceReportState === 'function') window.__bmwForceReportState(); } catch (e) {}",
+                        null,
+                    )
+                }
+            }
+            pendingResyncRunnable = runnable
+            mainHandler.postDelayed(runnable, delayMs)
+        }
+    }
+
+    private fun cancelPendingStateResync() {
+        val existing = synchronized(resyncLock) {
+            pendingResyncRunnable.also { pendingResyncRunnable = null }
+        }
+        if (existing != null) {
+            mainHandler.removeCallbacks(existing)
         }
     }
 

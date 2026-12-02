@@ -187,6 +187,94 @@ class SpotifyWebPolicyTest {
         assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("enforceFullVolume"))
         assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("__bmwPendingVolClampPct"))
         assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("isRemoteConnectActive"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("__bmwMarkPauseRequested"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("__bmwForceReportState"))
+        assertTrue(SpotifyWebPolicy.JS_INSTALL_STATE_OBSERVER.contains("resetPositionProgress"))
+        assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.PAUSE).contains("__bmwLastPauseClickAtMs"))
+        assertTrue(SpotifyWebPolicy.jsForMediaCommand(SpotifyWebPolicy.MediaCommand.PAUSE).contains("tracked[j].pause()"))
+    }
+
+    @Test
+    fun pauseDebounce_blocksRapidDuplicateToggleAndAllowsLaterPause() {
+        // Reproduces session_20261202_044907_1.log (04:49:57.159 double pausePlayback in same ms)
+        assertTrue(SpotifyWebPolicy.shouldIssuePauseCommand(nowMs = 10_000L, lastPauseIssuedAtMs = 0L))
+        assertFalse(SpotifyWebPolicy.shouldIssuePauseCommand(nowMs = 10_000L, lastPauseIssuedAtMs = 10_000L))
+        assertFalse(SpotifyWebPolicy.shouldIssuePauseCommand(nowMs = 10_144L, lastPauseIssuedAtMs = 10_000L))
+        assertFalse(SpotifyWebPolicy.shouldIssuePauseCommand(nowMs = 11_199L, lastPauseIssuedAtMs = 10_000L))
+        assertTrue(SpotifyWebPolicy.shouldIssuePauseCommand(nowMs = 11_200L, lastPauseIssuedAtMs = 10_000L))
+    }
+
+    @Test
+    fun playStateEchoSuppression_blocksStaleTrueEchoAfterPauseAndAllowsFalseOrExpired() {
+        // Reproduces session_20261202_044907_1.log (04:49:46.871 stale playing=true 166ms after pausePlayback)
+        val suppressUntil = 10_000L + SpotifyWebPolicy.PAUSE_ECHO_SUPPRESS_MS
+        assertTrue(
+            SpotifyWebPolicy.shouldSuppressPlayStateEcho(
+                reportedPlaying = true,
+                nowMs = 10_166L,
+                pauseSuppressUntilMs = suppressUntil,
+            ),
+        )
+        // Confirmed paused (false) is never suppressed
+        assertFalse(
+            SpotifyWebPolicy.shouldSuppressPlayStateEcho(
+                reportedPlaying = false,
+                nowMs = 10_166L,
+                pauseSuppressUntilMs = suppressUntil,
+            ),
+        )
+        // Genuine play after suppress window expires is allowed
+        assertFalse(
+            SpotifyWebPolicy.shouldSuppressPlayStateEcho(
+                reportedPlaying = true,
+                nowMs = suppressUntil,
+                pauseSuppressUntilMs = suppressUntil,
+            ),
+        )
+        // Cleared window (0L) never suppresses
+        assertFalse(
+            SpotifyWebPolicy.shouldSuppressPlayStateEcho(
+                reportedPlaying = true,
+                nowMs = 10_166L,
+                pauseSuppressUntilMs = 0L,
+            ),
+        )
+    }
+
+    @Test
+    fun fmTakeSettleGuard_blocksImmediateRetakeWarAndAllowsGenuineUserResume() {
+        // Reproduces session_20261202_044907_1.log: BMW changeModes(audio=1) at t=46_703,
+        // phantom Spotify Web start 168ms later at t=46_871 must be blocked!
+        assertFalse(
+            SpotifyWebPolicy.shouldAllowFmAudioRetakeAfterCarTake(
+                carOwnsAudio = true,
+                nowMs = 46_871L,
+                carTookAudioAtMs = 46_703L,
+            ),
+        )
+        assertFalse(
+            SpotifyWebPolicy.shouldAllowFmAudioRetakeAfterCarTake(
+                carOwnsAudio = true,
+                nowMs = 48_202L,
+                carTookAudioAtMs = 46_703L,
+            ),
+        )
+        // After 1.5s settle window, user pressing Play reclaims BMW audio cleanly
+        assertTrue(
+            SpotifyWebPolicy.shouldAllowFmAudioRetakeAfterCarTake(
+                carOwnsAudio = true,
+                nowMs = 48_203L,
+                carTookAudioAtMs = 46_703L,
+            ),
+        )
+        // When car does not own audio, never blocked
+        assertTrue(
+            SpotifyWebPolicy.shouldAllowFmAudioRetakeAfterCarTake(
+                carOwnsAudio = false,
+                nowMs = 46_871L,
+                carTookAudioAtMs = 46_703L,
+            ),
+        )
     }
 
     @Test

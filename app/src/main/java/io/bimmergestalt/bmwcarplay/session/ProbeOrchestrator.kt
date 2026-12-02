@@ -589,6 +589,7 @@ class ProbeOrchestrator(
                 if (sameAlreadyActive) {
                     val carNet = activeCarNetInfo.get()
                     if (carNet != null && !airPlayInfoSucceeded.get()) {
+                        earlyConnectAutoRetryUsed.set(false)
                         logger.log(
                             "WIFI",
                             "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" nakon prekida sesije — BMW Wi-Fi je već aktivan, odmah pokrećem ponovno AirPlay /info spajanje!",
@@ -940,12 +941,11 @@ class ProbeOrchestrator(
                     },
                     onFailure = { reasonHr ->
                         if (sessionGen.get() != gen) return@runSession
-                        spotifyWebHost.pausePlayback("greška CarPlay sesije")
                         videoActiveNow.set(false)
                         activeVideoSessionGen.compareAndSet(gen, 0L)
                         airPlayInfoSucceeded.set(false)
-                        val isEarlyEof = reasonHr.contains("EOF", ignoreCase = true) ||
-                            reasonHr.contains("reset", ignoreCase = true)
+                        val isEarlyEof = io.bimmergestalt.bmwcarplay.airplay.rtsp.RtspMessageMatching
+                            .shouldAutoRetryEarlySessionError(reasonHr)
                         if (isEarlyEof &&
                             activeCarNetInfo.get() != null &&
                             earlyConnectAutoRetryUsed.compareAndSet(false, true)
@@ -993,7 +993,6 @@ class ProbeOrchestrator(
                     },
                     onEnded = { reasonHr ->
                         if (sessionGen.get() != gen) return@runSession
-                        spotifyWebHost.pausePlayback("kraj CarPlay sesije")
                         videoActiveNow.set(false)
                         activeVideoSessionGen.compareAndSet(gen, 0L)
                         airPlayInfoSucceeded.set(false)

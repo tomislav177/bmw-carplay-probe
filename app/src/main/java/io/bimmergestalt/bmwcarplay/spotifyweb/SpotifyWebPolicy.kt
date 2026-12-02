@@ -166,6 +166,46 @@ object SpotifyWebPolicy {
         return !externalMusicActive && webWasLastActivePlayer
     }
 
+    const val PAUSE_DEBOUNCE_MS = 1_200L
+    const val PAUSE_ECHO_SUPPRESS_MS = 1_500L
+    const val FM_TAKE_SETTLE_MS = 1_500L
+
+    /**
+     * Prevents rapid duplicate `pausePlayback()` calls (e.g. `stopInternal()` + `handleWifiLost()`
+     * within the same millisecond) from double-clicking Spotify Web's Play/Pause toggle button and
+     * accidentally un-pausing playback.
+     */
+    fun shouldIssuePauseCommand(nowMs: Long, lastPauseIssuedAtMs: Long): Boolean {
+        if (lastPauseIssuedAtMs <= 0L) return true
+        val elapsed = nowMs - lastPauseIssuedAtMs
+        return elapsed < 0L || elapsed >= PAUSE_DEBOUNCE_MS
+    }
+
+    /**
+     * Suppresses stale in-flight `onState(playing=true)` echoes arriving across Chromium's async
+     * JavaBridge immediately after Kotlin commanded [SpotifyWebPlayerHost.pausePlayback].
+     */
+    fun shouldSuppressPlayStateEcho(
+        reportedPlaying: Boolean,
+        nowMs: Long,
+        pauseSuppressUntilMs: Long,
+    ): Boolean = reportedPlaying && pauseSuppressUntilMs > 0L && nowMs < pauseSuppressUntilMs
+
+    /**
+     * Guards against fighting BMW for `mainAudio` immediately after BMW issues `changeModes`
+     * (`audio=take`), matching [CarPlayAudioSender]'s 1.5 s FM-take settle window.
+     */
+    fun shouldAllowFmAudioRetakeAfterCarTake(
+        carOwnsAudio: Boolean,
+        nowMs: Long,
+        carTookAudioAtMs: Long,
+    ): Boolean {
+        if (!carOwnsAudio) return true
+        if (carTookAudioAtMs <= 0L) return true
+        val elapsed = nowMs - carTookAudioAtMs
+        return elapsed < 0L || elapsed >= FM_TAKE_SETTLE_MS
+    }
+
     /**
      * Auto-starts the embedded Spotify Web Player silently in the background ONLY when the user
      * enabled the toggle AND the active BMW session is using Screen Mirroring + CarPlay Audio.
@@ -228,8 +268,9 @@ object SpotifyWebPolicy {
      * 2. Clamps Spotify Connect's synced volume (`0.15..0.98`, e.g. `88%`) to `1.0` so BMW receives
      *    full digital headroom while preserving smooth low-level crossfade ramps (`<= 0.15`) and
      *    reporting each real clamp event once (non-sticky).
-     * 3. Guards DOM/MediaSession fallback against remote Spotify Connect playback banners and
-     *    initial pre-Widevine page load glitches so FM radio and TuneIn are never falsely hijacked.
+     * 3. Guards DOM/MediaSession fallback against remote Spotify Connect playback banners, initial
+     *    pre-Widevine page load glitches, and stale `playback-position` timestamps after a pause
+     *    so FM radio and BMW `changeModes` handoffs are never falsely hijacked.
      */
     const val JS_INSTALL_STATE_OBSERVER: String = """
         (function() {
@@ -237,6 +278,8 @@ object SpotifyWebPolicy {
           window.__bmwSpotifyObserverInstalled = true;
           window.__bmwTrackedMedia = window.__bmwTrackedMedia || [];
           window.__bmwPendingVolClampPct = -1;
+          window.__bmwPauseRequestedAtMs = 0;
+          window.__bmwLastPauseClickAtMs = 0;
           var lastSig = '';
           var lastPosText = '';
           var lastPosAdvanceMs = 0;
@@ -282,6 +325,25 @@ object SpotifyWebPolicy {
             } catch (e) {}
           }
 
+          function resetPositionProgress() {
+            lastPosAdvanceMs = 0;
+            try {
+              var el = document.querySelector('[data-testid="playback-position"]');
+              lastPosText = el ? String(el.textContent || '').trim() : '';
+            } catch (e) {
+              lastPosText = '';
+            }
+          }
+
+          function isPauseRecentlyRequested() {
+            return window.__bmwPauseRequestedAtMs > 0 && (Date.now() - window.__bmwPauseRequestedAtMs) < 3000;
+          }
+
+          window.__bmwMarkPauseRequested = function() {
+            window.__bmwPauseRequestedAtMs = Date.now();
+            resetPositionProgress();
+          };
+
           function isRemoteConnectActive() {
             try {
               var bar = document.querySelector('[data-testid="connect-bar"], [data-testid="device-picker-bar"]');
@@ -292,6 +354,7 @@ object SpotifyWebPolicy {
 
           function isPositionAdvancing() {
             try {
+              if (isPauseRecentlyRequested()) return false;
               var el = document.querySelector('[data-testid="playback-position"]');
               var txt = el ? String(el.textContent || '').trim() : '';
               var now = Date.now();
@@ -321,7 +384,7 @@ object SpotifyWebPolicy {
                   return true;
                 }
               }
-              if (isRemoteConnectActive()) {
+              if (isRemoteConnectActive() || isPauseRecentlyRequested()) {
                 return false;
               }
               var hasAnyMedia = tracked.length > 0 || els.length > 0;
@@ -369,6 +432,15 @@ object SpotifyWebPolicy {
               }
             } catch (e) {}
           }
+          window.__bmwForceReportState = function() {
+            lastSig = '';
+            reportState();
+          };
+
+          function onMediaPaused() {
+            resetPositionProgress();
+            reportState();
+          }
 
           try {
             if (!HTMLMediaElement.prototype.__bmwPlayHooked) {
@@ -376,16 +448,22 @@ object SpotifyWebPolicy {
               var origPlay = HTMLMediaElement.prototype.play;
               HTMLMediaElement.prototype.play = function() {
                 try {
+                  window.__bmwPauseRequestedAtMs = 0;
+                  window.__bmwLastPauseClickAtMs = 0;
                   enforceFullVolume(this);
                   var list = window.__bmwTrackedMedia;
                   if (list.indexOf(this) === -1) {
                     list.push(this);
                     if (list.length > 8) list.shift();
                     var self = this;
-                    this.addEventListener('playing', function() { enforceFullVolume(self); reportState(); });
+                    this.addEventListener('playing', function() {
+                      window.__bmwPauseRequestedAtMs = 0;
+                      enforceFullVolume(self);
+                      reportState();
+                    });
                     this.addEventListener('volumechange', function() { enforceFullVolume(self); reportState(); });
-                    this.addEventListener('pause', reportState);
-                    this.addEventListener('ended', reportState);
+                    this.addEventListener('pause', onMediaPaused);
+                    this.addEventListener('ended', onMediaPaused);
                   }
                 } catch (e) {}
                 setTimeout(reportState, 120);
@@ -396,8 +474,8 @@ object SpotifyWebPolicy {
 
           setInterval(reportState, 900);
           document.addEventListener('play', reportState, true);
-          document.addEventListener('pause', reportState, true);
-          document.addEventListener('ended', reportState, true);
+          document.addEventListener('pause', onMediaPaused, true);
+          document.addEventListener('ended', onMediaPaused, true);
           reportState();
         })();
     """
@@ -407,7 +485,7 @@ object SpotifyWebPolicy {
         MediaCommand.PAUSE -> """
             (function() {
               try {
-                var isPlaying = (typeof window.__bmwIsSpotifyPlaying === 'function')
+                var wasPlaying = (typeof window.__bmwIsSpotifyPlaying === 'function')
                   ? window.__bmwIsSpotifyPlaying()
                   : (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing');
                 var tracked = (window.__bmwTrackedMedia || []).slice();
@@ -416,20 +494,26 @@ object SpotifyWebPolicy {
                   if (tracked.indexOf(domEls[i]) === -1) tracked.push(domEls[i]);
                 }
                 for (var k = 0; k < tracked.length; k++) {
-                  if (tracked[k] && !tracked[k].paused && !tracked[k].ended) isPlaying = true;
+                  if (tracked[k] && !tracked[k].paused && !tracked[k].ended) wasPlaying = true;
                 }
                 var btn = document.querySelector('[data-testid="control-button-playpause"]');
-                if (!isPlaying && btn) {
+                if (!wasPlaying && btn) {
                   var lbl = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '')).toLowerCase();
-                  if (lbl.indexOf('pau') !== -1 || lbl.indexOf('wstrzym') !== -1) isPlaying = true;
+                  if (lbl.indexOf('pau') !== -1 || lbl.indexOf('wstrzym') !== -1) wasPlaying = true;
                 }
-                if (!isPlaying) return;
-                if (btn) {
-                  btn.click();
+                if (typeof window.__bmwMarkPauseRequested === 'function') {
+                  window.__bmwMarkPauseRequested();
                 } else {
-                  for (var j = 0; j < tracked.length; j++) {
-                    if (tracked[j] && !tracked[j].paused) tracked[j].pause();
-                  }
+                  window.__bmwPauseRequestedAtMs = Date.now();
+                }
+                var now = Date.now();
+                var canClickToggle = !window.__bmwLastPauseClickAtMs || (now - window.__bmwLastPauseClickAtMs) >= 1200;
+                if (wasPlaying && btn && canClickToggle) {
+                  window.__bmwLastPauseClickAtMs = now;
+                  btn.click();
+                }
+                for (var j = 0; j < tracked.length; j++) {
+                  if (tracked[j] && !tracked[j].paused) tracked[j].pause();
                 }
               } catch (e) {}
             })();
@@ -438,6 +522,8 @@ object SpotifyWebPolicy {
         MediaCommand.PLAY -> """
             (function() {
               try {
+                window.__bmwPauseRequestedAtMs = 0;
+                window.__bmwLastPauseClickAtMs = 0;
                 var isPlaying = (typeof window.__bmwIsSpotifyPlaying === 'function')
                   ? window.__bmwIsSpotifyPlaying()
                   : (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing');
@@ -464,6 +550,8 @@ object SpotifyWebPolicy {
         MediaCommand.PLAY_PAUSE -> """
             (function() {
               try {
+                window.__bmwPauseRequestedAtMs = 0;
+                window.__bmwLastPauseClickAtMs = 0;
                 var btn = document.querySelector('[data-testid="control-button-playpause"]');
                 if (btn) {
                   btn.click();
