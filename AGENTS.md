@@ -99,6 +99,10 @@
        - **Idempotentno pauziranje Spotify Weba bez fantomskog otimanja zvuka**: `PAUSE` JS odmah resetira `lastPosAdvanceMs = 0`, direktno pauzira `<audio>` elemente i štiti `control-button-playpause` 1,2 s click-debounceom protiv dvostrukog klika; `SpotifyWebPlayerHost` dodaje 1,2 s pause debounce i 1,5 s suzbijanje zakašnjelih JavaBridge `playing=true` odjeka (koje se odmah ukida čim JS potvrdi `playing=false`, uz automatski resync nakon prozora).
        - **FM-take settle zaštita za Spotify Web + uklonjeni dupli pause pozivi**: `CarPlayRtspSession` blokira povrat zvuka iz Spotify Weba unutar 1,5 s nakon što BMW pošalje `changeModes (audio=1)`, a `ProbeOrchestrator` više ne zove redundantni `pausePlayback()` u `onFailure`/`onEnded`.
        - **Popravljen 2,2 s automatski oporavak nakon `EOF`-a na kriptiranom `GET /info`**: `fetchEncryptedDisplayAndHidInfo()` više ne guta zatvoreni kontrolni socket u `Fallback 800×480` → `Broken pipe`, a `RtspMessageMatching.shouldAutoRetryEarlySessionError()` sada prepoznaje i `Broken pipe` / `EPIPE` / `ECONNRESET` uz reset `earlyConnectAutoRetryUsed` kod svježeg BMW `0x5703` reconnecta.
+     - **`v1.1.7` (Popravak mrtve BMW Wi-Fi mreže `ENONET` / `ECONNABORTED` iz povratnog loga `session_20261203_163026.log`)**:
+       - **4-slojna detekcija mrtvog `carNetwork` handlea kad Android/One UI propusti `onLost`**: pasivni `NetworkCallback.onLost(activeNetwork)` u `CarWifiConnector` više ne guta gubitak dok je `specifierCallback` aktivan; dodani `isNetworkStillAlive()` i atomski `invalidateDeadNetwork()`; `ProbeOrchestrator` provjerava živost `carNetwork` na `onEnded`/`onFailure` (`Software caused connection abort`), mDNS `onServiceLost`, `0x5703` i `0x4301` prije ponovnog korištenja.
+       - **Trenutni prekid `ENONET` petlje u `AirPlayInfoClient`**: čim `createSocket()`/`connect()` dobije `ENONET (Machine is not on the network)` / `ENETDOWN` / `ENODEV`, prekida `/info` petlju u 1 ms (umjesto 45 s uzaludnih pokušaja) i odmah okida svježe Wi-Fi spajanje (`CarWifiHealthPolicy`).
+       - **Tiho pozadinsko ponovno spajanje u vožnji s 6 s rezervnom obavijesti**: ako je ista BMW Wi-Fi mreža već bila spojena u istoj vožnji dok je `MainActivity` u pozadini (npr. Google Karte na ekranu), `ProbeOrchestrator` odmah pokušava tiho `WifiNetworkSpecifier` ponovno spajanje bez diranja mobitela, a tek ako ne prođe unutar 6 s šalje heads-up obavijest za jednododirni oporavak.
 
 ---
 
@@ -130,7 +134,8 @@ app/src/main/java/io/bimmergestalt/bmwcarplay/
 │       ├── Iap2Parsers.kt            # 0x1D01, X.509 certifikat, 0x5703, 0x4301, iPhone 0x1D01 builder
 │       └── Iap2SessionCoordinator.kt # Cijeli BT iAP2 tok + trajni keep-alive pump
 ├── net/
-│   ├── CarWifiConnector.kt           # Foreground WifiNetworkSpecifier (bez bindProcessToNetwork -> 5G ostaje živ!)
+│   ├── CarWifiConnector.kt           # Foreground WifiNetworkSpecifier + liveness/dead-network invalidacija (bez bindProcessToNetwork -> 5G ostaje živ!)
+│   ├── CarWifiHealthPolicy.kt        # Čista Kotlin klasifikacija ENONET/ECONNABORTED grešaka i politika Wi-Fi oporavka
 │   └── IpSubnetMatcher.kt            # Provjera podmreže (CIDR + 169.254/16 AutoIP)
 ├── mirror/
 │   ├── MirrorLayoutConfig.kt         # MirrorLayoutMode (Smart Crop 122px / 1:1 Fit 240px), DockSide (L/D), MirrorDisplayConfig

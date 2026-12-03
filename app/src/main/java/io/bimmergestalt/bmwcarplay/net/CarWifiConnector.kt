@@ -84,12 +84,61 @@ class CarWifiConnector(
     fun isWifiEnabled(): Boolean = runCatching { wifiManager?.isWifiEnabled == true }.getOrDefault(true)
 
     /**
+     * Synchronously queries Android [ConnectivityManager] to verify that [network] still exists
+     * as an active Wi-Fi network with valid link properties. Catches the Samsung/Android edge case
+     * where BMW tears down its hotspot (`netd` returns `ENONET`) without delivering `onLost()`.
+     */
+    fun isNetworkStillAlive(network: Network?): Boolean {
+        if (network == null) return false
+        return runCatching {
+            val caps = connectivityManager.getNetworkCapabilities(network) ?: return@runCatching false
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@runCatching false
+            val lp = connectivityManager.getLinkProperties(network) ?: return@runCatching false
+            lp.linkAddresses.isNotEmpty() || !lp.interfaceName.isNullOrBlank()
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Forcibly clears a dead/stale [carNetwork] handle and its stale [WifiNetworkSpecifier]
+     * callback when Android failed to deliver `onLost()` (e.g. `ENONET` on socket bind or
+     * `getNetworkCapabilities(network) == null`).
+     *
+     * Atomic & idempotent: returns `true` only if [deadNetwork] (or whichever network was active
+     * when [deadNetwork] is null) was actually invalidated by this call.
+     */
+    fun invalidateDeadNetwork(
+        deadNetwork: Network?,
+        reasonHr: String,
+    ): Boolean = synchronized(callbackLock) {
+        val current = activeNetwork.get() ?: return false
+        if (deadNetwork != null && current != deadNetwork) {
+            return false
+        }
+        releaseSpecifierOnly()
+        lastObservedWifiNetwork.compareAndSet(current, null)
+        lastObservedWifiSsid.set(null)
+        if (activeNetwork.compareAndSet(current, null)) {
+            val ssid = activeInfo.getAndSet(null)?.ssid.orEmpty()
+            connectedToCarWifi.set(false)
+            releaseMulticastLock()
+            logger.log(
+                "WIFI",
+                "⚠ Mrtva BMW Wi-Fi mreža ($current, SSID=\"$ssid\") prisilno očišćena bez sistemskog onLost: $reasonHr",
+            )
+            return true
+        }
+        return false
+    }
+
+    /**
      * Starts a passive Wi-Fi observer (no system dialog) that watches for a manual connection
      * to [targetSsid] in Android Wi-Fi settings.
      *
      * CRITICAL: While [specifierCallback] is active, the passive observer NEVER unregisters
-     * [specifierCallback] and NEVER races with it — unregistering a [WifiNetworkSpecifier]
-     * callback immediately causes Android to tear down the Wi-Fi connection!
+     * [specifierCallback] on discovery/capabilities updates — unregistering a live
+     * [WifiNetworkSpecifier] callback immediately causes Android to tear down the Wi-Fi link!
+     * Only when Android explicitly reports `onLost(activeNetwork)` for the exact active car
+     * network do we clean up the dead specifier callback so reconnect is never stuck on `ENONET`.
      */
     fun startPassiveObserver(
         targetSsid: String,
@@ -139,7 +188,15 @@ class CarWifiConnector(
             override fun onLost(network: Network) {
                 runCatching {
                     lastObservedWifiNetwork.compareAndSet(network, null)
-                    if (activeNetwork.get() == network && specifierCallback.get() == null) {
+                    val lostActive = synchronized(callbackLock) {
+                        if (activeNetwork.get() == network) {
+                            releaseSpecifierOnly()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (lostActive) {
                         handleNetworkLost(network, cleanTarget, onLost)
                     }
                 }.onFailure { e ->
@@ -294,9 +351,11 @@ class CarWifiConnector(
 
             override fun onLost(network: Network) {
                 runCatching {
-                    // Release this lost specifier callback so passive/manual reconnect is never blocked
-                    if (specifierCallback.compareAndSet(this, null)) {
-                        runCatching { connectivityManager.unregisterNetworkCallback(this) }
+                    synchronized(callbackLock) {
+                        // Release this lost specifier callback so passive/manual reconnect is never blocked
+                        if (specifierCallback.compareAndSet(this, null)) {
+                            runCatching { connectivityManager.unregisterNetworkCallback(this) }
+                        }
                     }
                     handleNetworkLost(network, ssid, onLost)
                 }.onFailure { e ->
@@ -338,11 +397,8 @@ class CarWifiConnector(
         onLinkUpdated: (CarNetworkInfo) -> Unit,
         onUnavailable: (reasonHr: String) -> Unit,
     ) {
-        val candidate = lastObservedWifiNetwork.get()
-            ?: connectivityManager.activeNetwork?.takeIf { net ->
-                connectivityManager.getNetworkCapabilities(net)
-                    ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            }
+        val candidate = lastObservedWifiNetwork.get()?.takeIf { isNetworkStillAlive(it) }
+            ?: connectivityManager.activeNetwork?.takeIf { isNetworkStillAlive(it) }
 
         if (candidate == null) {
             val msg = "Mobitel trenutno nije spojen ni na jednu Wi-Fi mrežu — spoji se na \"$targetSsid\" u Wi-Fi postavkama"
@@ -489,6 +545,8 @@ class CarWifiConnector(
         onLost: (reasonHr: String) -> Unit,
     ) {
         if (activeNetwork.compareAndSet(network, null)) {
+            lastObservedWifiNetwork.compareAndSet(network, null)
+            lastObservedWifiSsid.set(null)
             connectedToCarWifi.set(false)
             activeInfo.set(null)
             releaseMulticastLock()

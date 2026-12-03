@@ -26,6 +26,7 @@ class AirPlayMdnsBrowser(
     context: Context,
     private val logger: DiagnosticLogger,
     private val onEndpointDiscovered: (DiscoveredAirPlayService) -> Unit,
+    private val onServiceLostCallback: (serviceName: String) -> Unit = {},
 ) {
     data class DiscoveredAirPlayService(
         val serviceName: String,
@@ -89,6 +90,7 @@ class AirPlayMdnsBrowser(
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                 if (!running.get()) return
                 logger.log("MDNS-AIRPLAY", "Servis nestao s mreže: ${serviceInfo.serviceName}")
+                onServiceLostCallback(serviceInfo.serviceName)
             }
         }
 
@@ -158,6 +160,7 @@ class AirPlayMdnsBrowser(
                 override fun onServiceLost() {
                     if (!running.get()) return
                     logger.log("MDNS-AIRPLAY", "ServiceInfoCallback: servis ${serviceInfo.serviceName} izgubljen")
+                    onServiceLostCallback(serviceInfo.serviceName)
                 }
 
                 override fun onServiceInfoCallbackUnregistered() = Unit

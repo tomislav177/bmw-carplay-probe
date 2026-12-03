@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.media.projection.MediaProjection
+import android.net.Network
 import io.bimmergestalt.bmwcarplay.airplay.AirPlayInfoClient
 import io.bimmergestalt.bmwcarplay.airplay.AirPlayMdnsBrowser
 import io.bimmergestalt.bmwcarplay.airplay.CarPlayCtrlServer
@@ -21,6 +22,7 @@ import io.bimmergestalt.bmwcarplay.iap2.csm.Iap2SessionCoordinator
 import io.bimmergestalt.bmwcarplay.iap2.link.Iap2LinkChannel
 import io.bimmergestalt.bmwcarplay.mirror.ScreenCaptureManager
 import io.bimmergestalt.bmwcarplay.net.CarWifiConnector
+import io.bimmergestalt.bmwcarplay.net.CarWifiHealthPolicy
 import io.bimmergestalt.bmwcarplay.service.ProbeForegroundService
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_AIRPLAY_INFO
 import io.bimmergestalt.bmwcarplay.session.ProbeSessionState.Companion.STEP_BT_RFCOMM
@@ -57,6 +59,10 @@ class ProbeOrchestrator(
     private val logger: DiagnosticLogger,
     private val spotifyWebHost: SpotifyWebPlayerHost,
 ) {
+    companion object {
+        private const val BACKGROUND_RECONNECT_ALERT_DELAY_MS = 6_000L
+    }
+
     private data class PendingWifiJoin(
         val gen: Long,
         val config: Iap2Parsers.WifiConfiguration,
@@ -67,7 +73,9 @@ class ProbeOrchestrator(
 
     private val sessionGen = AtomicLong(0)
     private val activityInForeground = AtomicBoolean(false)
-    private val activeProbeGen = AtomicLong(0L)
+    private val probeRunSeq = AtomicLong(0L)
+    private val activeProbeId = AtomicLong(0L)
+    private val wifiReconnectAttemptGen = AtomicLong(0L)
     private val airPlayInfoSucceeded = AtomicBoolean(false)
     private val activeVideoSessionGen = AtomicLong(0L)
     private val videoActiveNow = AtomicBoolean(false)
@@ -93,13 +101,19 @@ class ProbeOrchestrator(
     )
     private val wifiConnector = CarWifiConnector(context, logger)
     private val ctrlServer = CarPlayCtrlServer(context, logger, onCarInvite = ::handleCarCtrlInvite)
-    private val mdnsBrowser = AirPlayMdnsBrowser(context, logger, onEndpointDiscovered = ::handleMdnsAirPlayDiscovered)
+    private val mdnsBrowser = AirPlayMdnsBrowser(
+        context = context,
+        logger = logger,
+        onEndpointDiscovered = ::handleMdnsAirPlayDiscovered,
+        onServiceLostCallback = ::handleMdnsAirPlayLost,
+    )
     private val infoClient = AirPlayInfoClient(logger)
     private val carPlayRtspSession = CarPlayRtspSession(logger)
 
     private val activeLinkChannel = AtomicReference<Iap2LinkChannel?>(null)
     private val activeCarNetInfo = AtomicReference<CarWifiConnector.CarNetworkInfo?>(null)
     private val lastWifiConfig = AtomicReference<Iap2Parsers.WifiConfiguration?>(null)
+    private val lastConnectedWifiConfig = AtomicReference<Iap2Parsers.WifiConfiguration?>(null)
     private val pendingForegroundWifi = AtomicReference<PendingWifiJoin?>(null)
 
     @Volatile
@@ -142,13 +156,19 @@ class ProbeOrchestrator(
     /**
      * Called by [io.bimmergestalt.bmwcarplay.ui.MainActivity] from `onResume` / `onPause`.
      * Immediately triggers deferred foreground `WifiNetworkSpecifier` if 0x5703 arrived
-     * while the user was still on Samsung Bluetooth Settings.
+     * while the user was still on Samsung Bluetooth Settings or another mirrored app.
      */
     fun setActivityForeground(inForeground: Boolean) {
         val prev = activityInForeground.getAndSet(inForeground)
         if (!inForeground) return
 
         ProbeForegroundService.cancelWifiReadyAlert(context)
+        val gen = sessionGen.get()
+        val cachedNet = activeCarNetInfo.get()
+        if (cachedNet != null && !wifiConnector.isNetworkStillAlive(cachedNet.network)) {
+            invalidateDeadCarNetwork(gen, cachedNet.network, "BMW Wi-Fi mreža nestala u pozadini")
+        }
+
         val pending = pendingForegroundWifi.getAndSet(null)
         if (pending != null &&
             sessionGen.get() == pending.gen &&
@@ -159,7 +179,7 @@ class ProbeOrchestrator(
                 "WIFI",
                 "✓ Aplikacija je ponovno u prvom planu — odmah pokrećem WifiNetworkSpecifier za \"${pending.config.ssid}\"!",
             )
-            launchWifiSpecifierConnect(pending.gen, pending.config)
+            launchWifiSpecifierConnect(pending.gen, pending.config, backgroundAutoReconnect = false)
         } else if (!prev && _state.value.isRunning) {
             // If Step 5 previously timed out (onUnavailable) while backgrounded, let user retry cleanly
             val st = _state.value
@@ -172,7 +192,7 @@ class ProbeOrchestrator(
                     "WIFI",
                     "Povratak u aplikaciju nakon neuspjelog Wi-Fi pokušaja — automatski ponavljam WifiNetworkSpecifier za \"${cfg.ssid}\"...",
                 )
-                launchWifiSpecifierConnect(sessionGen.get(), cfg)
+                launchWifiSpecifierConnect(gen, cfg, backgroundAutoReconnect = false)
             }
         }
     }
@@ -184,7 +204,8 @@ class ProbeOrchestrator(
     fun startFullProbe(): Boolean {
         stopInternal(logStop = false, releaseProjection = false)
         val gen = sessionGen.incrementAndGet()
-        activeProbeGen.set(0L)
+        activeProbeId.set(0L)
+        wifiReconnectAttemptGen.incrementAndGet()
         activeVideoSessionGen.set(0L)
         videoActiveNow.set(false)
         airPlayInfoSucceeded.set(false)
@@ -193,6 +214,7 @@ class ProbeOrchestrator(
         lastCarPlayStartSession = null
         activeCarNetInfo.set(null)
         lastWifiConfig.set(null)
+        lastConnectedWifiConfig.set(null)
         pendingForegroundWifi.set(null)
         infoClient.clearCandidates()
 
@@ -259,13 +281,15 @@ class ProbeOrchestrator(
     ) {
         stopInternal(logStop = false, releaseProjection = false)
         val gen = sessionGen.incrementAndGet()
-        activeProbeGen.set(0L)
+        activeProbeId.set(0L)
+        wifiReconnectAttemptGen.incrementAndGet()
         activeVideoSessionGen.set(0L)
         videoActiveNow.set(false)
         airPlayInfoSucceeded.set(false)
         earlyConnectAutoRetryUsed.set(false)
         lastCarPlayStartSession = null
         activeCarNetInfo.set(null)
+        lastConnectedWifiConfig.set(null)
         pendingForegroundWifi.set(null)
         infoClient.clearCandidates()
 
@@ -315,7 +339,7 @@ class ProbeOrchestrator(
         pendingForegroundWifi.set(null)
         ProbeForegroundService.cancelWifiReadyAlert(context)
         logger.log("WIFI", "Korisnik zatražio ponovno foreground spajanje na \"${cfg.ssid}\"...")
-        launchWifiSpecifierConnect(gen, cfg)
+        launchWifiSpecifierConnect(gen, cfg, backgroundAutoReconnect = false)
     }
 
     /**
@@ -353,6 +377,7 @@ class ProbeOrchestrator(
 
     private fun stopInternal(logStop: Boolean, releaseProjection: Boolean) {
         sessionGen.incrementAndGet()
+        wifiReconnectAttemptGen.incrementAndGet()
         ProbeForegroundService.cancelWifiReadyAlert(context)
         pendingForegroundWifi.set(null)
         carPlayRtspSession.stop()
@@ -371,7 +396,8 @@ class ProbeOrchestrator(
         btEventMonitor.stop()
         btProfileGuard.close()
         activeCarNetInfo.set(null)
-        activeProbeGen.set(0L)
+        lastConnectedWifiConfig.set(null)
+        activeProbeId.set(0L)
         airPlayInfoSucceeded.set(false)
 
         if (logStop) {
@@ -569,8 +595,32 @@ class ProbeOrchestrator(
             onWifiCredentials = { wifiCfg ->
                 if (sessionGen.get() != gen) return@Iap2SessionCoordinator
                 val prevCfg = lastWifiConfig.getAndSet(wifiCfg)
-                val sameAlreadyActive = prevCfg == wifiCfg &&
-                    (activeCarNetInfo.get() != null || wifiConnector.isSpecifierActive())
+                val existingCarNet = activeCarNetInfo.get()
+                val existingCarNetAlive = existingCarNet != null &&
+                    wifiConnector.isNetworkStillAlive(existingCarNet.network)
+
+                if (existingCarNet != null && !existingCarNetAlive) {
+                    logger.log(
+                        "WIFI",
+                        "⚠ Primljen 0x5703 za \"${wifiCfg.ssid}\", ali spremljena mreža (${existingCarNet.network}) više nije aktivna u Androidu — čistim mrtvu mrežu i spajam se iznova!",
+                    )
+                    invalidateDeadCarNetwork(
+                        gen = gen,
+                        deadNetwork = existingCarNet.network,
+                        reasonHr = "BMW Wi-Fi mreža nestala prije novog 0x5703",
+                    )
+                }
+
+                val liveCarNet = activeCarNetInfo.get()
+                val liveCarNetAlive = liveCarNet != null &&
+                    ((liveCarNet == existingCarNet && existingCarNetAlive) || wifiConnector.isNetworkStillAlive(liveCarNet.network))
+                val action = CarWifiHealthPolicy.decideActionOnWifiCredentials(
+                    sameConfigAsPrevious = (prevCfg == wifiCfg),
+                    hasActiveCarNetwork = (liveCarNet != null),
+                    activeCarNetworkAlive = liveCarNetAlive,
+                    specifierRequestActive = wifiConnector.isSpecifierActive(),
+                    airPlayInfoSucceeded = airPlayInfoSucceeded.get(),
+                )
 
                 _state.update {
                     it.copy(
@@ -586,26 +636,35 @@ class ProbeOrchestrator(
                     )
                 }
 
-                if (sameAlreadyActive) {
-                    val carNet = activeCarNetInfo.get()
-                    if (carNet != null && !airPlayInfoSucceeded.get()) {
+                when (action) {
+                    CarWifiHealthPolicy.WifiCredentialsAction.REUSE_LIVE_WIFI_FOR_AIRPLAY -> {
                         earlyConnectAutoRetryUsed.set(false)
                         logger.log(
                             "WIFI",
-                            "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" nakon prekida sesije — BMW Wi-Fi je već aktivan, odmah pokrećem ponovno AirPlay /info spajanje!",
+                            "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" nakon prekida sesije — BMW Wi-Fi (${liveCarNet?.network}) je provjereno živ, odmah pokrećem ponovno AirPlay /info spajanje!",
                         )
                         ensureAirPlayProbeRunning(gen)
-                    } else if (carNet == null) {
+                    }
+
+                    CarWifiHealthPolicy.WifiCredentialsAction.WAIT_FOR_IN_FLIGHT_SPECIFIER -> {
                         logger.log(
                             "WIFI",
-                            "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" bez aktivne Wi-Fi mreže — pokrećem ponovno spajanje!",
+                            "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" dok je WifiNetworkSpecifier zahtjev već u tijeku — čekam spajanje...",
                         )
-                        beginWifiStage(gen, wifiCfg, forceImmediate = false)
-                    } else {
+                    }
+
+                    CarWifiHealthPolicy.WifiCredentialsAction.KEEP_ACTIVE_SESSION -> {
                         logger.log("WIFI", "Ponovljeni 0x5703 za \"${wifiCfg.ssid}\" — Wi-Fi i CarPlay sesija su već aktivni")
                     }
-                } else {
-                    beginWifiStage(gen, wifiCfg, forceImmediate = false)
+
+                    CarWifiHealthPolicy.WifiCredentialsAction.CONNECT_WIFI_FRESH -> {
+                        earlyConnectAutoRetryUsed.set(false)
+                        logger.log(
+                            "WIFI",
+                            "Pokrećem svježe spajanje na BMW Wi-Fi \"${wifiCfg.ssid}\" (mreža nije aktivna ili su podaci promijenjeni)...",
+                        )
+                        beginWifiStage(gen, wifiCfg, forceImmediate = false)
+                    }
                 }
             },
             onStartCarPlaySession = { startSess ->
@@ -617,8 +676,19 @@ class ProbeOrchestrator(
                 }
                 val carNet = activeCarNetInfo.get()
                 if (carNet != null && !airPlayInfoSucceeded.get()) {
-                    logger.log("AIRPLAY-INFO", "Primljen 0x4301 (${startSess.ipAddresses}:$port) — odmah pokrećem/ponavljam /info upit!")
-                    ensureAirPlayProbeRunning(gen)
+                    if (!wifiConnector.isNetworkStillAlive(carNet.network)) {
+                        invalidateDeadCarNetwork(
+                            gen = gen,
+                            deadNetwork = carNet.network,
+                            reasonHr = "BMW Wi-Fi mreža nije aktivna pri primitku 0x4301",
+                        )
+                        lastWifiConfig.get()?.let { cfg ->
+                            beginWifiStage(gen, cfg, forceImmediate = false)
+                        }
+                    } else {
+                        logger.log("AIRPLAY-INFO", "Primljen 0x4301 (${startSess.ipAddresses}:$port) — odmah pokrećem/ponavljam /info upit!")
+                        ensureAirPlayProbeRunning(gen)
+                    }
                 }
             },
             onError = { stepIndex, msgHr ->
@@ -650,47 +720,83 @@ class ProbeOrchestrator(
             onLost = { reasonHr -> handleWifiLost(gen, reasonHr) },
         )
 
-        if (forceImmediate || activityInForeground.get()) {
-            pendingForegroundWifi.set(null)
-            ProbeForegroundService.cancelWifiReadyAlert(context)
-            logger.log(
-                "WIFI",
-                "Aplikacija je u prvom planu — odmah pokrećem WifiNetworkSpecifier za \"${wifiCfg.ssid}\"...",
-            )
-            launchWifiSpecifierConnect(gen, wifiCfg)
-        } else {
-            // Android 14–17 / Samsung One UI blocks WifiNetworkSpecifier's system confirmation popup
-            // when requestNetwork() is called while the Activity is in the background!
-            pendingForegroundWifi.set(PendingWifiJoin(gen, wifiCfg))
-            logger.log(
-                "WIFI",
-                "Aplikacija je trenutno u POZADINI (npr. Samsung BT postavke) — Android/One UI blokira Wi-Fi prozor iz pozadine! " +
-                    "Šaljem hitnu obavijest; čim se vratiš u BMW CarPlay Probe, odmah pokrećem spajanje na \"${wifiCfg.ssid}\"!",
-            )
-            _state.update {
-                it.copy(
-                    statusHeadlineHr = "BMW Wi-Fi spreman! Vrati se u aplikaciju (BMW čeka ~60 s)",
-                    waitingForForegroundWifi = true,
-                ).updateStep(
-                    STEP_WIFI_CONNECTED,
-                    StepStatus.IN_PROGRESS,
-                    "Vrati se u aplikaciju (ili dodirni obavijest) za spajanje na \"${wifiCfg.ssid}\"...",
+        val launchMode = CarWifiHealthPolicy.decideWifiJoinLaunchMode(
+            forceImmediate = forceImmediate,
+            activityInForeground = activityInForeground.get(),
+            previouslyConnectedSameConfig = (lastConnectedWifiConfig.get() == wifiCfg),
+        )
+
+        when (launchMode) {
+            CarWifiHealthPolicy.WifiJoinLaunchMode.FOREGROUND_IMMEDIATE -> {
+                pendingForegroundWifi.set(null)
+                ProbeForegroundService.cancelWifiReadyAlert(context)
+                logger.log(
+                    "WIFI",
+                    "Aplikacija je u prvom planu — odmah pokrećem WifiNetworkSpecifier za \"${wifiCfg.ssid}\"...",
                 )
+                launchWifiSpecifierConnect(gen, wifiCfg, backgroundAutoReconnect = false)
             }
-            ProbeForegroundService.showWifiReadyAlert(context, wifiCfg.ssid)
+
+            CarWifiHealthPolicy.WifiJoinLaunchMode.BACKGROUND_AUTO_RECONNECT_WITH_FALLBACK -> {
+                pendingForegroundWifi.set(null)
+                ProbeForegroundService.cancelWifiReadyAlert(context)
+                logger.log(
+                    "WIFI",
+                    "Aplikacija je u pozadini, ali \"${wifiCfg.ssid}\" je već bio spojen u ovoj vožnji — pokušavam tiho automatsko ponovno spajanje (rezervna obavijest za ${BACKGROUND_RECONNECT_ALERT_DELAY_MS / 1000} s)...",
+                )
+                val attemptId = launchWifiSpecifierConnect(gen, wifiCfg, backgroundAutoReconnect = true)
+                if (attemptId > 0L) {
+                    scheduleBackgroundReconnectFallbackAlert(gen, attemptId, wifiCfg)
+                }
+            }
+
+            CarWifiHealthPolicy.WifiJoinLaunchMode.DEFER_TO_FOREGROUND_ALERT -> {
+                // Android 14–17 / Samsung One UI blocks WifiNetworkSpecifier's system confirmation popup
+                // when requestNetwork() is called while the Activity is in the background!
+                pendingForegroundWifi.set(PendingWifiJoin(gen, wifiCfg))
+                logger.log(
+                    "WIFI",
+                    "Aplikacija je trenutno u POZADINI (npr. Samsung BT postavke) — Android/One UI blokira Wi-Fi prozor iz pozadine! " +
+                        "Šaljem hitnu obavijest; čim se vratiš u BMW CarPlay Probe, odmah pokrećem spajanje na \"${wifiCfg.ssid}\"!",
+                )
+                _state.update {
+                    it.copy(
+                        statusHeadlineHr = "BMW Wi-Fi spreman! Vrati se u aplikaciju (BMW čeka ~60 s)",
+                        waitingForForegroundWifi = true,
+                    ).updateStep(
+                        STEP_WIFI_CONNECTED,
+                        StepStatus.IN_PROGRESS,
+                        "Vrati se u aplikaciju (ili dodirni obavijest) za spajanje na \"${wifiCfg.ssid}\"...",
+                    )
+                }
+                ProbeForegroundService.showWifiReadyAlert(context, wifiCfg.ssid)
+            }
         }
     }
 
-    private fun launchWifiSpecifierConnect(gen: Long, wifiCfg: Iap2Parsers.WifiConfiguration) {
-        if (sessionGen.get() != gen) return
+    private fun launchWifiSpecifierConnect(
+        gen: Long,
+        wifiCfg: Iap2Parsers.WifiConfiguration,
+        backgroundAutoReconnect: Boolean,
+    ): Long {
+        if (sessionGen.get() != gen) return 0L
+        val attemptId = wifiReconnectAttemptGen.incrementAndGet()
         _state.update {
             it.copy(
-                statusHeadlineHr = "Spajam se na BMW Wi-Fi \"${wifiCfg.ssid}\" — klikni Poveži u Samsung prozoru...",
+                statusHeadlineHr = if (backgroundAutoReconnect) {
+                    "Automatski ponovno spajam BMW Wi-Fi \"${wifiCfg.ssid}\"..."
+                } else {
+                    "Spajam se na BMW Wi-Fi \"${wifiCfg.ssid}\" — klikni Poveži u Samsung prozoru..."
+                },
                 waitingForForegroundWifi = false,
             ).updateStep(
                 STEP_WIFI_CONNECTED,
                 StepStatus.IN_PROGRESS,
-                "Spajam WifiNetworkSpecifier na \"${wifiCfg.ssid}\"...",
+                if (backgroundAutoReconnect) {
+                    "Automatsko ponovno spajanje na \"${wifiCfg.ssid}\"..."
+                } else {
+                    "Spajam WifiNetworkSpecifier na \"${wifiCfg.ssid}\"..."
+                },
             )
         }
 
@@ -701,19 +807,77 @@ class ProbeOrchestrator(
             onUnavailable = { reasonHr ->
                 if (sessionGen.get() != gen) return@connect
                 if (activeCarNetInfo.get() != null) return@connect
-                _state.update {
-                    it.copy(
-                        statusHeadlineHr = "Wi-Fi spajanje nije uspjelo — klikni Ponovi ili kopiraj lozinku",
-                        waitingForForegroundWifi = false,
-                    ).updateStep(STEP_WIFI_CONNECTED, StepStatus.ERROR, reasonHr)
+                if (backgroundAutoReconnect && !activityInForeground.get()) {
+                    pendingForegroundWifi.set(PendingWifiJoin(gen, wifiCfg))
+                    ProbeForegroundService.showWifiReadyAlert(context, wifiCfg.ssid)
+                    _state.update {
+                        it.copy(
+                            statusHeadlineHr = "BMW Wi-Fi treba potvrdu — dodirni obavijest ili otvori aplikaciju",
+                            waitingForForegroundWifi = true,
+                        ).updateStep(STEP_WIFI_CONNECTED, StepStatus.ERROR, reasonHr)
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            statusHeadlineHr = "Wi-Fi spajanje nije uspjelo — klikni Ponovi ili kopiraj lozinku",
+                            waitingForForegroundWifi = false,
+                        ).updateStep(STEP_WIFI_CONNECTED, StepStatus.ERROR, reasonHr)
+                    }
                 }
             },
             onLost = { reasonHr -> handleWifiLost(gen, reasonHr) },
         )
+        return attemptId
+    }
+
+    private fun scheduleBackgroundReconnectFallbackAlert(
+        gen: Long,
+        attemptId: Long,
+        wifiCfg: Iap2Parsers.WifiConfiguration,
+    ) {
+        Thread(
+            Runnable bgFallback@{
+                try {
+                    Thread.sleep(BACKGROUND_RECONNECT_ALERT_DELAY_MS)
+                } catch (_: InterruptedException) {
+                    return@bgFallback
+                }
+                if (sessionGen.get() != gen ||
+                    wifiReconnectAttemptGen.get() != attemptId ||
+                    !_state.value.isRunning ||
+                    activeCarNetInfo.get() != null ||
+                    activityInForeground.get()
+                ) {
+                    return@bgFallback
+                }
+                pendingForegroundWifi.set(PendingWifiJoin(gen, wifiCfg))
+                logger.log(
+                    "WIFI",
+                    "Tiho pozadinsko Wi-Fi spajanje na \"${wifiCfg.ssid}\" nije dovršeno unutar ${BACKGROUND_RECONNECT_ALERT_DELAY_MS / 1000} s — šaljem obavijest za povratak u aplikaciju!",
+                )
+                _state.update {
+                    it.copy(
+                        statusHeadlineHr = "BMW Wi-Fi čeka potvrdu — dodirni obavijest za spajanje",
+                        waitingForForegroundWifi = true,
+                    ).updateStep(
+                        STEP_WIFI_CONNECTED,
+                        StepStatus.IN_PROGRESS,
+                        "Dodirni obavijest ili otvori aplikaciju za spajanje na \"${wifiCfg.ssid}\"...",
+                    )
+                }
+                ProbeForegroundService.showWifiReadyAlert(context, wifiCfg.ssid)
+            },
+            "wifi-bg-fallback-gen$gen",
+        ).apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun handleWifiConnected(gen: Long, carNetInfo: CarWifiConnector.CarNetworkInfo) {
         if (sessionGen.get() != gen || !_state.value.isRunning) return
+        wifiReconnectAttemptGen.incrementAndGet()
+        lastConnectedWifiConfig.set(lastWifiConfig.get())
         pendingForegroundWifi.set(null)
         ProbeForegroundService.cancelWifiReadyAlert(context)
         activeCarNetInfo.set(carNetInfo)
@@ -757,6 +921,28 @@ class ProbeOrchestrator(
         infoClient.triggerImmediateRetry()
     }
 
+    /**
+     * Atomically invalidates a dead/stale [deadNetwork] (when Android omitted `onLost()`) and runs
+     * [handleWifiLost] at most once. Returns `true` if this call actually tore down a stale network.
+     */
+    private fun invalidateDeadCarNetwork(
+        gen: Long,
+        deadNetwork: Network,
+        reasonHr: String,
+    ): Boolean {
+        if (sessionGen.get() != gen) return false
+        val invalidatedInConnector = wifiConnector.invalidateDeadNetwork(deadNetwork, reasonHr)
+        val currentOrchestratorNet = activeCarNetInfo.get()
+        val invalidatedInOrchestrator = currentOrchestratorNet != null &&
+            currentOrchestratorNet.network == deadNetwork &&
+            activeCarNetInfo.compareAndSet(currentOrchestratorNet, null)
+        if (invalidatedInConnector || invalidatedInOrchestrator) {
+            handleWifiLost(gen, reasonHr)
+            return true
+        }
+        return false
+    }
+
     private fun handleWifiLost(gen: Long, reasonHr: String) {
         if (sessionGen.get() != gen) return
         activeCarNetInfo.set(null)
@@ -766,9 +952,10 @@ class ProbeOrchestrator(
         activeVideoSessionGen.compareAndSet(gen, 0L)
         videoActiveNow.set(false)
         infoClient.stop()
+        infoClient.clearCandidates()
         mdnsBrowser.stop()
         ctrlServer.stop()
-        activeProbeGen.compareAndSet(gen, 0L)
+        activeProbeId.set(0L)
         airPlayInfoSucceeded.set(false)
 
         _state.update { curr ->
@@ -793,7 +980,8 @@ class ProbeOrchestrator(
     private fun ensureAirPlayProbeRunning(gen: Long) {
         if (sessionGen.get() != gen || !_state.value.isRunning) return
         if (airPlayInfoSucceeded.get()) return
-        if (!activeProbeGen.compareAndSet(0L, gen)) {
+        val myProbeId = probeRunSeq.incrementAndGet()
+        if (!activeProbeId.compareAndSet(0L, myProbeId)) {
             infoClient.triggerImmediateRetry()
             return
         }
@@ -831,9 +1019,25 @@ class ProbeOrchestrator(
                                 .updateStep(STEP_AIRPLAY_INFO, StepStatus.ERROR, reasonHr)
                         }
                     },
+                    onDeadNetwork = { deadNetwork, reasonHr, isDefinite ->
+                        if (sessionGen.get() != gen || !_state.value.isRunning) return@probeWithRetries
+                        if (isDefinite || !wifiConnector.isNetworkStillAlive(deadNetwork)) {
+                            val invalidated = invalidateDeadCarNetwork(gen, deadNetwork, reasonHr)
+                            if (invalidated) {
+                                val cfg = lastWifiConfig.get()
+                                if (cfg != null && sessionGen.get() == gen && _state.value.isRunning) {
+                                    logger.log(
+                                        "WIFI",
+                                        "AirPlay /info otkrio mrtvu mrežu ($deadNetwork) — odmah pokrećem automatski oporavak BMW Wi-Fi veze za \"${cfg.ssid}\"!",
+                                    )
+                                    beginWifiStage(gen, cfg, forceImmediate = false)
+                                }
+                            }
+                        }
+                    },
                 )
             } finally {
-                activeProbeGen.compareAndSet(gen, 0L)
+                activeProbeId.compareAndSet(myProbeId, 0L)
             }
         }, "airplay-info-gen$gen").apply {
             isDaemon = true
@@ -944,6 +1148,31 @@ class ProbeOrchestrator(
                         videoActiveNow.set(false)
                         activeVideoSessionGen.compareAndSet(gen, 0L)
                         airPlayInfoSucceeded.set(false)
+
+                        val currentNet = activeCarNetInfo.get()
+                        val definiteDeadNet = CarWifiHealthPolicy.isDefiniteDeadNetworkErrorMessage(reasonHr)
+                        if (currentNet != null &&
+                            (definiteDeadNet || !wifiConnector.isNetworkStillAlive(currentNet.network))
+                        ) {
+                            logger.log(
+                                "WIFI",
+                                "CarPlay pokretanje palo ($reasonHr) na mrtvoj Wi-Fi mreži (${currentNet.network}) — čistim mrtvu mrežu!",
+                            )
+                            val invalidated = invalidateDeadCarNetwork(
+                                gen = gen,
+                                deadNetwork = currentNet.network,
+                                reasonHr = "Izgubljen BMW Wi-Fi ($reasonHr)",
+                            )
+                            if (invalidated && definiteDeadNet) {
+                                lastWifiConfig.get()?.let { cfg ->
+                                    if (sessionGen.get() == gen && _state.value.isRunning) {
+                                        beginWifiStage(gen, cfg, forceImmediate = false)
+                                    }
+                                }
+                            }
+                            return@runSession
+                        }
+
                         val isEarlyEof = io.bimmergestalt.bmwcarplay.airplay.rtsp.RtspMessageMatching
                             .shouldAutoRetryEarlySessionError(reasonHr)
                         if (isEarlyEof &&
@@ -967,9 +1196,16 @@ class ProbeOrchestrator(
                                     } catch (_: InterruptedException) {
                                         return@eofRetry
                                     }
-                                    if (sessionGen.get() == gen &&
+                                    val liveNet = activeCarNetInfo.get()
+                                    if (liveNet != null && !wifiConnector.isNetworkStillAlive(liveNet.network)) {
+                                        invalidateDeadCarNetwork(
+                                            gen = gen,
+                                            deadNetwork = liveNet.network,
+                                            reasonHr = "BMW Wi-Fi mreža nestala tijekom 2,2s oporavka",
+                                        )
+                                    } else if (sessionGen.get() == gen &&
                                         _state.value.isRunning &&
-                                        activeCarNetInfo.get() != null &&
+                                        liveNet != null &&
                                         !airPlayInfoSucceeded.get() &&
                                         activeVideoSessionGen.get() == 0L
                                     ) {
@@ -996,6 +1232,27 @@ class ProbeOrchestrator(
                         videoActiveNow.set(false)
                         activeVideoSessionGen.compareAndSet(gen, 0L)
                         airPlayInfoSucceeded.set(false)
+
+                        val currentNet = activeCarNetInfo.get()
+                        if (currentNet != null && !wifiConnector.isNetworkStillAlive(currentNet.network)) {
+                            logger.log(
+                                "WIFI",
+                                "Sesija prekinuta ($reasonHr) i BMW Wi-Fi mreža (${currentNet.network}) više nije živa — odmah čistim mrtvu mrežu (spremno za svježi reconnect)!",
+                            )
+                            invalidateDeadCarNetwork(
+                                gen = gen,
+                                deadNetwork = currentNet.network,
+                                reasonHr = "Izgubljen BMW Wi-Fi ($reasonHr)",
+                            )
+                            return@runSession
+                        }
+                        if (CarWifiHealthPolicy.isLikelyWifiCollapseReason(reasonHr)) {
+                            logger.log(
+                                "WIFI",
+                                "Sesija prekinuta uz mrežni prekid ($reasonHr); pratit ću živost BMW Wi-Fi mreže na sljedećem spajanju",
+                            )
+                        }
+
                         logger.log("AIRPLAY-INFO", "Resetiram airPlayInfoSucceeded=false nakon prekida sesije — spreman za automatsko ponovno spajanje BMW-a")
                         _state.update {
                             it.copy(
@@ -1059,6 +1316,23 @@ class ProbeOrchestrator(
             ensureAirPlayProbeRunning(gen)
         } else {
             infoClient.triggerImmediateRetry()
+        }
+    }
+
+    private fun handleMdnsAirPlayLost(serviceName: String) {
+        if (!_state.value.isRunning) return
+        val gen = sessionGen.get()
+        val carNet = activeCarNetInfo.get() ?: return
+        if (!wifiConnector.isNetworkStillAlive(carNet.network)) {
+            logger.log(
+                "WIFI",
+                "mDNS servis \"$serviceName\" nestao i BMW Wi-Fi mreža (${carNet.network}) više nije aktivna — čistim mrtvu mrežu!",
+            )
+            invalidateDeadCarNetwork(
+                gen = gen,
+                deadNetwork = carNet.network,
+                reasonHr = "BMW CarPlay Wi-Fi mreža nestala (mDNS servis \"$serviceName\" izgubljen)",
+            )
         }
     }
 

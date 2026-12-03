@@ -1,8 +1,10 @@
 package io.bimmergestalt.bmwcarplay.airplay
 
+import android.net.Network
 import io.bimmergestalt.bmwcarplay.diag.DiagnosticLogger
 import io.bimmergestalt.bmwcarplay.diag.HexDump
 import io.bimmergestalt.bmwcarplay.net.CarWifiConnector
+import io.bimmergestalt.bmwcarplay.net.CarWifiHealthPolicy
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.Inet6Address
@@ -103,6 +105,7 @@ class AirPlayInfoClient(
         carNetInfoProvider: () -> CarWifiConnector.CarNetworkInfo?,
         onSuccess: (InfoResult) -> Unit,
         onFailure: (reasonHr: String) -> Unit,
+        onDeadNetwork: (deadNetwork: Network, reasonHr: String, isDefinite: Boolean) -> Unit = { _, _, _ -> },
     ) {
         val myGen = runGen.incrementAndGet()
         running.set(true)
@@ -155,12 +158,26 @@ class AirPlayInfoClient(
                     "AIRPLAY-INFO",
                     "Pokušaj #$attempt: GET /info RTSP/1.0 -> ${target.host}:${target.port} [${target.source}]",
                 )
-                val result = tryFetchInfoWithFallback(latestNet, target.host, target.port, myGen)
-                if (result != null && runGen.get() == myGen) {
+                val outcome = tryFetchInfoWithFallback(latestNet, target.host, target.port, myGen)
+                if (outcome.result != null && runGen.get() == myGen) {
                     running.set(false)
-                    logger.log("AIRPLAY-INFO", formatInfoSummaryHr(result))
-                    onSuccess(result)
+                    logger.log("AIRPLAY-INFO", formatInfoSummaryHr(outcome.result))
+                    onSuccess(outcome.result)
                     return
+                }
+                if (outcome.deadNetworkReason != null && runGen.get() == myGen) {
+                    if (outcome.isDefiniteDeadNetwork) {
+                        running.set(false)
+                        logger.log(
+                            "AIRPLAY-INFO",
+                            "✗ BMW Wi-Fi mreža (${latestNet.network}) više nije živa (${outcome.deadNetworkReason}) — prekidam /info petlju i pokrećem ponovno spajanje Wi-Fi-ja!",
+                        )
+                        onDeadNetwork(latestNet.network, outcome.deadNetworkReason, true)
+                        return
+                    } else {
+                        onDeadNetwork(latestNet.network, outcome.deadNetworkReason, false)
+                        if (!running.get() || runGen.get() != myGen) return
+                    }
                 }
             }
 
@@ -179,23 +196,27 @@ class AirPlayInfoClient(
         host: String,
         port: Int,
         myGen: Long,
-    ): InfoResult? {
+    ): FetchOutcome {
         // Standard iOS Wireless CarPlay GET /info includes qualifier=["txtAirPlay"].
         // If an older head unit responds with a non-200 status, fall back immediately to empty bplist {}.
         val qualifierBody = BinaryPlist.encode(linkedMapOf("qualifier" to listOf("txtAirPlay")))
         val firstAttempt = tryFetchInfo(carNetInfo, host, port, qualifierBody, "qualifier=txtAirPlay")
-        if (firstAttempt.result != null) return firstAttempt.result
+        if (firstAttempt.result != null || firstAttempt.deadNetworkReason != null) {
+            return firstAttempt
+        }
         if (firstAttempt.gotNon200RtspResponse && running.get() && runGen.get() == myGen) {
             logger.log("AIRPLAY-INFO", "Auto vratio non-200 na qualifier=txtAirPlay — ponavljam s praznim bplist {}...")
             val emptyBody = BinaryPlist.encode(linkedMapOf<String, Any?>())
-            return tryFetchInfo(carNetInfo, host, port, emptyBody, "prazan bplist").result
+            return tryFetchInfo(carNetInfo, host, port, emptyBody, "prazan bplist")
         }
-        return null
+        return firstAttempt
     }
 
     private data class FetchOutcome(
         val result: InfoResult?,
         val gotNon200RtspResponse: Boolean = false,
+        val deadNetworkReason: String? = null,
+        val isDefiniteDeadNetwork: Boolean = false,
     )
 
     private fun tryFetchInfo(
@@ -215,8 +236,14 @@ class AirPlayInfoClient(
         val socket = try {
             carNetInfo.network.socketFactory.createSocket()
         } catch (e: IOException) {
-            logger.log("AIRPLAY-INFO", "Ne mogu kreirati socket na carNetwork: ${e.message}")
-            return FetchOutcome(null)
+            val errMsg = e.message ?: e.javaClass.simpleName
+            logger.log("AIRPLAY-INFO", "Ne mogu kreirati socket na carNetwork: $errMsg")
+            val isDead = CarWifiHealthPolicy.isDeadNetworkSocketCreateError(e)
+            return FetchOutcome(
+                result = null,
+                deadNetworkReason = if (isDead) "Ne mogu vezati socket na carNetwork ($errMsg)" else null,
+                isDefiniteDeadNetwork = isDead,
+            )
         }
 
         activeSocket.set(socket)
@@ -272,8 +299,14 @@ class AirPlayInfoClient(
                 ),
             )
         } catch (e: IOException) {
-            logger.log("AIRPLAY-INFO", "Veza prema $host:$port nije uspjela: ${e.message}")
-            FetchOutcome(null)
+            val errMsg = e.message ?: e.javaClass.simpleName
+            logger.log("AIRPLAY-INFO", "Veza prema $host:$port nije uspjela: $errMsg")
+            val isDead = CarWifiHealthPolicy.isDeadNetworkConnectError(e, isIpv6Target = host.contains(':'))
+            FetchOutcome(
+                result = null,
+                deadNetworkReason = if (isDead) "carNetwork nije dostupan ($errMsg)" else null,
+                isDefiniteDeadNetwork = CarWifiHealthPolicy.isDefiniteDeadNetworkError(e),
+            )
         } catch (e: Exception) {
             logger.log("AIRPLAY-INFO", "Greška pri parsiranju /info od $host:$port: ${e.message}")
             FetchOutcome(null)
